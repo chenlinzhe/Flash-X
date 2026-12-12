@@ -141,7 +141,12 @@ public sealed class ScanWindow : Window
 
     public ScanWindow(string? initialPath, string? snapshotPath = null)
     {
-        Title = "Flash-X v2026.11.16.8 · 磁盘空间分析"; Width = 1120; Height = 730; MinWidth = 800; MinHeight = 530;
+        Title = "Flash-X v2026.12.12.1 · 磁盘空间分析";
+        var area = SystemParameters.WorkArea;
+        MinWidth = Math.Min(800, area.Width * 0.96);
+        MinHeight = Math.Min(530, area.Height * 0.96);
+        Width = Math.Clamp(area.Width * 0.86, MinWidth, 1680);
+        Height = Math.Clamp(area.Height * 0.88, MinHeight, 1100);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Resources.MergedDictionaries.Add(InterfaceTheme.Create());
         FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI"); FontSize = 13;
@@ -171,7 +176,17 @@ public sealed class ScanWindow : Window
         menu.Margin = new Thickness(0);
         menu.VerticalAlignment = VerticalAlignment.Center;
         foreach (MenuItem item in menu.Items) item.Padding = new Thickness(8, 2, 8, 2);
+        DockPanel.SetDock(menu, Dock.Left);
         menuRow.Children.Add(menu);
+        var dragArea = new Border { Background = Brushes.Transparent };
+        dragArea.MouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ClickCount == 2)
+                WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+            else if (e.LeftButton == System.Windows.Input.MouseButtonState.Pressed)
+                DragMove();
+        };
+        menuRow.Children.Add(dragArea);
         DockPanel.SetDock(menuRow, Dock.Top);
         outer.Children.Add(menuRow);
         var top = new StackPanel(); DockPanel.SetDock(top, Dock.Top); top.Children.Add(_protectionWarning);
@@ -448,7 +463,11 @@ public sealed class ScanWindow : Window
         try
         {
             var settings = DesktopSettings.Load();
-            Width = settings.Width; Height = settings.Height;
+            if (File.Exists(DesktopSettings.FilePath))
+            {
+                Width = Math.Min(settings.Width, area.Width * 0.96);
+                Height = Math.Min(settings.Height, area.Height * 0.96);
+            }
             _memoryBudgetGiB = settings.MemoryBudgetGiB;
             _retainFileNodes = settings.RetainFileNodes; _compactMode.IsChecked = !_retainFileNodes;
             SetTargetPath(settings.LastPath); _chart.Bars = settings.Bars;

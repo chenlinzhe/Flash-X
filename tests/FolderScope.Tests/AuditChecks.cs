@@ -462,6 +462,42 @@ internal static class AuditChecks
                 Require(report.Cancelled && !report.Complete && report.Root.TotalBytes == 7,
                     "Late cancellation lost or discarded previously read bytes");
             });
+            Check("first enumeration failure is not a verified empty directory", () =>
+            {
+                var root = Path.Combine(scratch, "first-enumeration");
+                Directory.CreateDirectory(Path.Combine(root, "empty"));
+                Directory.CreateDirectory(Path.Combine(root, "blocked"));
+                IEnumerable<FileSystemInfo> Enumerate(DirectoryInfo directory, EnumerationOptions options)
+                {
+                    if (directory.Name == "blocked") throw new UnauthorizedAccessException("Injected access denial");
+                    foreach (var entry in directory.EnumerateFileSystemInfos("*", options)) yield return entry;
+                }
+
+                foreach (var mode in new[] { "memory", "compact", "disk" })
+                {
+                    using var store = mode == "disk" ? new FileDetailStore(Path.Combine(scratch, "first-enumeration.jsonl")) : null;
+                    var report = new DirectoryScanner(Enumerate).Scan(root, retainFileNodes: mode == "memory", fileDetails: store);
+                    var empty = report.Nodes.Single(n => n.Name == "empty");
+                    var blocked = report.Nodes.Single(n => n.Name == "blocked");
+                    Require(empty.TotalBytes == 0 && NodeSizeStatus.Get(empty) == NodeSizeState.Known,
+                        "Normal empty directory was not a verified zero in " + mode);
+                    Require(blocked.TotalBytes == 0 && NodeSizeStatus.Get(blocked) == NodeSizeState.Unknown
+                        && blocked.IncompleteReasons.HasFlag(ScanIncompleteReason.AccessDenied),
+                        "Denied directory appeared empty in " + mode);
+                    Require(!report.Complete && NodeSizeStatus.Get(report.Root) == NodeSizeState.Unknown
+                        && report.Root.IncompleteReasons.HasFlag(ScanIncompleteReason.AccessDenied),
+                        "Denial did not propagate to the root in " + mode);
+                    Require(report.Issues.Single() is { Operation: "enumerate", ErrorCode: 5 } issue && issue.Path == blocked.Path,
+                        "Denial diagnostics did not identify the blocked directory in " + mode);
+                    store?.Finish(writeIndex: true);
+                    var markdown = Path.Combine(scratch, $"first-enumeration-{mode}.md");
+                    AnalysisReportWriter.Write(report, markdown);
+                    var text = File.ReadAllText(markdown);
+                    Require(text.Contains("文件逻辑大小合计：未知；") && text.Contains($"| {empty.Path} | 0 |")
+                        && text.Contains($"| {blocked.Path} | 未知 |"),
+                        "AI report did not distinguish unavailable totals from verified zero in " + mode);
+                }
+            });
             Check("child enumeration failure preserves bytes and propagates to root", () =>
             {
                 IEnumerable<FileSystemInfo> Enumerate(DirectoryInfo directory, EnumerationOptions options)
@@ -478,6 +514,10 @@ internal static class AuditChecks
                     Require(preview.Enumerated && preview.Incomplete && preview.DirectBytes == 5,
                         "Live preview lost the enumeration failure or the bytes already read");
                     Require(child.TotalBytes == 5 && report.Root.TotalBytes == 12 && !report.Complete, "Lost known bytes after enumeration failed");
+                    var markdown = Path.Combine(scratch, $"partial-enumeration-{retain}.md");
+                    AnalysisReportWriter.Write(report, markdown);
+                    Require(File.ReadAllText(markdown).Contains("文件逻辑大小合计：至少 12 字节（部分结果）；"),
+                        "AI report presented partial bytes as an exact total");
                     Require(new[] { child, report.Root }.All(n => NodeSizeStatus.Get(n) == NodeSizeState.Partial && n.IncompleteReasons.HasFlag(ScanIncompleteReason.ReadError)), "Lost partial state or error reason");
                     Require(report.Issues.Any(i => i.Path == child.Path && i.Operation == "enumerate"), "Lost failing directory");
                 }
@@ -557,6 +597,34 @@ internal static class AuditChecks
                 Require(ranked.Count == 3 && ranked[0].Name == "allocated-large"
                     && ranked.Skip(1).All(node => node.TotalAllocatedBytes == 0),
                     "Allocation ranking used logical bytes or mixed unknown with zero");
+            });
+            Check("AI report separates logical zero, unknown allocation and deduplicated links", () =>
+            {
+                var report = new ScanReport { RootPath = fixture, MeasuresAllocatedSpace = true };
+                report.Nodes.Add(new ScanNode { Name = "root", Path = fixture, IsDirectory = true, TotalBytes = 10 });
+                report.Nodes.Add(new ScanNode { Id = 1, ParentId = 0, Name = "unknown", Path = "unknown", IsDirectory = true, Incomplete = true });
+                report.Nodes.Add(new ScanNode { Id = 2, ParentId = 0, Name = "empty", Path = "empty", TotalAllocatedBytes = 0 });
+                report.Nodes.Add(new ScanNode { Id = 3, ParentId = 0, Name = "alias", Path = "alias", TotalBytes = 10,
+                    TotalAllocatedBytes = 0, HardLinkDuplicate = true });
+                var output = Path.Combine(scratch, "ai-allocation.md");
+                AnalysisReportWriter.Write(report, output);
+                var rendered = File.ReadAllText(output);
+                Require(rendered.Contains("| unknown | 未知 | 未知 | Unknown | 未知 |")
+                    && rendered.Contains("| empty | 0 | 0 | Known | 0.00% |")
+                    && rendered.Contains("| alias | 10 | 0（重复硬链接） | Known | 100.00% |"),
+                    "AI report lost an allocation or logical-size distinction");
+            });
+            Check("AI report explains when compact scans omit file details", () =>
+            {
+                var report = new DirectoryScanner().Scan(fixture, retainFileNodes: false);
+                Require(report.Complete && report.Root.TotalFiles == 3 && report.Root.TotalBytes == 12,
+                    "Compact fixture did not retain file aggregates");
+                var output = Path.Combine(scratch, "ai-no-file-details.md");
+                AnalysisReportWriter.Write(report, output);
+                var rendered = File.ReadAllText(output);
+                Require(rendered.Contains("文件数：3") && rendered.Contains("未保留单文件明细")
+                    && !rendered.Contains("最大文件（最多50项）"),
+                    "The report implied the largest-file table covered the scan");
             });
             Check("global ranking includes exact GiB across stored parents", () =>
             {

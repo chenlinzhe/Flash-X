@@ -24,13 +24,18 @@ internal sealed class AnalysisChat : DockPanel
     private readonly Button _stop = new() { Content = "停止回复", Padding = new Thickness(10, 2, 10, 2), Margin = new Thickness(6, 0, 0, 0) };
     private readonly StackPanel _messages = new();
     private readonly ScrollViewer _transcript;
-    private readonly List<Turn> _history = [];
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, Dictionary<(int, string), List<Turn>>> _contexts = new();
+    private Expander? _latest;
+    private readonly Func<string, IReadOnlyList<Turn>, CancellationToken, Task<string>> _analyze;
     private (object Report, int Id, string Path)? _identity;
     private Func<string>? _material;
     private CancellationTokenSource? _pending;
 
-    public AnalysisChat()
+    public AnalysisChat() : this((material, turns, token) => ModelSettings.Load().Analyze(material, turns, token)) { }
+
+    internal AnalysisChat(Func<string, IReadOnlyList<Turn>, CancellationToken, Task<string>> analyze)
     {
+        _analyze = analyze;
         Margin = new Thickness(14, 10, 14, 10);
         var header = new DockPanel { Margin = new Thickness(0, 0, 0, 5) };
         var actions = new StackPanel { Orientation = Orientation.Horizontal };
@@ -106,15 +111,12 @@ internal sealed class AnalysisChat : DockPanel
     public void SetTarget(object report, int id, string path, Func<string> material)
     {
         if (_identity is { } current && ReferenceEquals(current.Report, report) && current.Id == id && current.Path == path) return;
-        Cancel();
+        if (_latest is not null && _pending is null) _latest.IsExpanded = false;
         _identity = (report, id, path);
         _material = material;
-        _history.Clear();
-        _messages.Children.Clear();
-        _input.Clear();
         _target.Text = "当前目标 · " + (path == "shell:MyComputerFolder" ? "整个电脑" : path);
         _target.ToolTip = path;
-        SetStatus("输入问题，分析当前目标的用途和清理候选。");
+        if (_pending is null) SetStatus("输入问题，分析当前目标的用途和清理候选。");
         UpdateButtons();
     }
 
@@ -144,7 +146,7 @@ internal sealed class AnalysisChat : DockPanel
         _status.ToolTip = text;
     }
 
-    private void AddMessage(string text, bool fromUser)
+    private static void AddMessage(StackPanel body, string text, bool fromUser)
     {
         var content = new StackPanel();
         if (fromUser)
@@ -162,50 +164,79 @@ internal sealed class AnalysisChat : DockPanel
             copy.Click += (_, _) => { Clipboard.SetText(text); copy.Content = "已复制"; };
             content.Children.Add(copy);
         }
-        _messages.Children.Add(new Border { Child = content,
+        body.Children.Add(new Border { Child = content,
             Background = fromUser ? new SolidColorBrush(Color.FromRgb(241, 243, 245)) : Brushes.Transparent,
             CornerRadius = new CornerRadius(14),
             HorizontalAlignment = fromUser ? HorizontalAlignment.Right : HorizontalAlignment.Stretch,
             Margin = fromUser ? new Thickness(60, 10, 8, 10) : new Thickness(8, 6, 8, 12),
             Padding = fromUser ? new Thickness(14, 9, 14, 9) : new Thickness(0) });
+    }
+
+    private void ScrollToLatest() =>
         Dispatcher.BeginInvoke(new Action(() => _transcript.ScrollToEnd()),
             System.Windows.Threading.DispatcherPriority.Loaded);
-    }
 
     private async Task SendAsync(string input, bool clearInput = true)
     {
         var question = input.Trim();
-        if (question.Length == 0 || _material is null || _pending is not null) return;
+        if (_identity is not { } target || question.Length == 0 || _material is null || _pending is not null) return;
         using var request = new CancellationTokenSource();
         _pending = request;
         UpdateButtons();
         if (clearInput) _input.Clear();
-        AddMessage(question, fromUser: true);
-        SetStatus("正在等待模型回复…");
+        var path = target.Path == "shell:MyComputerFolder" ? "整个电脑" : target.Path;
+        var contexts = _contexts.GetOrCreateValue(target.Report);
+        var key = (target.Id, target.Path);
+        if (!contexts.TryGetValue(key, out var history)) contexts[key] = history = [];
+        if (_latest is not null) _latest.IsExpanded = false;
+        var body = new StackPanel();
+        var label = new TextBlock
+        {
+            Text = question.ReplaceLineEndings(" ") + "  ·  " + path,
+            TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = path + Environment.NewLine + question,
+            Foreground = Brushes.SlateGray, FontSize = 12, VerticalAlignment = VerticalAlignment.Center
+        };
+        var section = new Expander
+        {
+            Header = label, Content = body, IsExpanded = true,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 2, 0, 2)
+        };
+        _latest = section;
+        _messages.Children.Add(section);
+        AddMessage(body, question, fromUser: true);
+        ScrollToLatest();
+        SetStatus("正在回复 · " + path);
         try
         {
-            var settings = ModelSettings.Load();
             var context = _material();
             var userTurn = new Turn("user", question);
-            var turns = _history.TakeLast(12).Append(userTurn).ToArray();
-            var answer = await settings.Analyze(context, turns, request.Token);
+            var turns = history.Append(userTurn).ToArray();
+            var answer = await _analyze(context, turns, request.Token);
+            request.Token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(_pending, request)) return;
-            _history.Add(userTurn);
-            _history.Add(new Turn("assistant", answer));
-            if (_history.Count > 12) _history.RemoveRange(0, _history.Count - 12);
-            AddMessage(answer, fromUser: false);
-            SetStatus("回复完成 · " + settings.Model);
+            history.Add(userTurn);
+            history.Add(new Turn("assistant", answer));
+            if (history.Count > 12) history.RemoveRange(0, history.Count - 12);
+            AddMessage(body, answer, fromUser: false);
+            SetStatus("回复完成 · " + path);
+            if (_identity == target && section.IsExpanded) ScrollToLatest();
         }
         catch (OperationCanceledException)
         {
-            if (ReferenceEquals(_pending, request)) SetStatus(request.IsCancellationRequested ? "已停止回复。" : "模型响应超时，可重试。");
+            if (ReferenceEquals(_pending, request))
+            {
+                var reason = request.IsCancellationRequested ? "已停止回复" : "模型响应超时，可重试";
+                label.Text = reason + " · " + label.Text;
+                SetStatus(reason + " · " + path);
+            }
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or IOException or UnauthorizedAccessException
             or InvalidOperationException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
         {
             if (ReferenceEquals(_pending, request))
             {
-                if (clearInput && _input.Text.Length == 0) _input.Text = question;
+                label.Text = "分析失败 · " + label.Text;
+                if (_identity == target && clearInput && _input.Text.Length == 0) _input.Text = question;
                 SetStatus("分析失败：" + ex.Message);
             }
         }
