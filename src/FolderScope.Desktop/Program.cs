@@ -131,7 +131,7 @@ public sealed class ScanWindow : Window
         set => _baseFilter = value;
     }
     private readonly TextBox _searchInput = new() { Height = 32, Width = 224, Margin = new Thickness(8, 0, 0, 0), ToolTip = "按名称或路径筛选整份扫描结果" };
-    private StackPanel? _resultFilterPanel;
+    private Button? _resultFilterButton;
     private readonly TextBox _resultMinimumMiB = new() { Height = 32, Width = 62, HorizontalContentAlignment = HorizontalAlignment.Center, Margin = new Thickness(8, 0, 7, 0), ToolTip = "筛选整份扫描中严格大于此 MiB 值的项目；留空取消大小筛选" };
     private string _filterDescription = "";
     private bool _filterExclude;
@@ -141,7 +141,7 @@ public sealed class ScanWindow : Window
 
     public ScanWindow(string? initialPath, string? snapshotPath = null)
     {
-        Title = "Flash-X v2026.12.12.1 · 磁盘空间分析";
+        Title = "Flash-X v2026.12.15.1 · 磁盘空间分析";
         var area = SystemParameters.WorkArea;
         MinWidth = Math.Min(800, area.Width * 0.96);
         MinHeight = Math.Min(530, area.Height * 0.96);
@@ -243,9 +243,17 @@ public sealed class ScanWindow : Window
         search.Children.Add(_resultMinimumMiB);
         search.Children.Add(new TextBlock { Text = "MiB", VerticalAlignment = VerticalAlignment.Center });
         var searchButton = MakeButton("筛选");
+        var filterDelay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         async Task ApplyResultFilters()
         {
-            if (_report is null || _busy) return;
+            if (_busy)
+            {
+                filterDelay.Start();
+                _status.Text = "正在处理数据，完成后自动筛选。";
+                return;
+            }
+            if (_report is null) return;
+            filterDelay.Stop();
             _quickSearchText = _searchInput.Text.Trim();
             if (!string.IsNullOrWhiteSpace(_resultMinimumMiB.Text))
             {
@@ -265,13 +273,12 @@ public sealed class ScanWindow : Window
         searchButton.Click += async (_, _) => await ApplyResultFilters();
         _searchInput.KeyDown += async (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; await ApplyResultFilters(); } };
         _resultMinimumMiB.KeyDown += async (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; await ApplyResultFilters(); } };
-        var filterDelay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
         filterDelay.Tick += async (_, _) => { if (_busy) return; filterDelay.Stop(); await ApplyResultFilters(); };
         _searchInput.TextChanged += (_, _) => { filterDelay.Stop(); filterDelay.Start(); };
         _resultMinimumMiB.TextChanged += (_, _) => { filterDelay.Stop(); filterDelay.Start(); };
         Closed += (_, _) => filterDelay.Stop();
-        search.IsEnabled = _report is not null;
-        _resultFilterPanel = search;
+        searchButton.IsEnabled = _report is not null;
+        _resultFilterButton = searchButton;
         var filterRow = new DockPanel();
         var historyButton = _historySelector;
         var historyContent = new DockPanel();
@@ -490,8 +497,16 @@ public sealed class ScanWindow : Window
         {
             try
             {
-                var latest = ScanHistory.Recent().FirstOrDefault();
-                if (latest is not null) await LoadReport(latest, automatic: true);
+                await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+                if (!IsLoaded || _busy || _report is not null) return;
+                var latest = await Task.Run(() => ScanHistory.Recent().FirstOrDefault());
+                if (!IsLoaded || _busy || _report is not null) return;
+                if (latest is not null)
+                {
+                    searchButton.IsEnabled = true;
+                    try { await LoadReport(latest, automatic: true); }
+                    finally { searchButton.IsEnabled = _report is not null; }
+                }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { _status.Text = "上次结果未恢复：" + ex.Message; }
@@ -603,7 +618,7 @@ public sealed class ScanWindow : Window
                 { detailStatus += " · 自动保存未完成：" + ex.Message; }
                 return (report, index, detailStatus);
             });
-            _chartCancellation?.Cancel(); ++_chartRequest; _chartSummaries.Clear(); CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false; _report = report; SetHistoryRecord(report.RootPath, report.FinishedUtc); if (_resultFilterPanel is not null) _resultFilterPanel.IsEnabled = true; _allocatedColumn.Visibility = report.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed; _children = index.Children;
+            _chartCancellation?.Cancel(); ++_chartRequest; _chartSummaries.Clear(); CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false; _report = report; SetHistoryRecord(report.RootPath, report.FinishedUtc); if (_resultFilterButton is not null) _resultFilterButton.IsEnabled = true; _allocatedColumn.Visibility = report.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed; _children = index.Children;
             if (report.RootPath == ComputerScanner.SelectionName && _children.TryGetValue(0, out var drivesInOrder))
                 drivesInOrder.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path)); _directDirectoryCounts = index.DirectDirectories;
             _fileDetailsPath = report.FileDetailsPath; _fileDetailsReport = report.FileDetailsPath is null ? null : report;
@@ -1296,7 +1311,7 @@ public sealed class ScanWindow : Window
             }
 
             resumeBrowseOffset = _browseCancellation is null ? null : _browseOffset;
-            _status.Text = automatic ? "正在恢复上次扫描结果…" : "正在载入扫描记录…";
+            _status.Text = automatic ? "正在恢复上次扫描结果，可先输入筛选条件…" : "正在载入扫描记录…";
             var overview = await Task.Run(() => ScanHistoryOverview.TryRead(snapshotFile), token);
             token.ThrowIfCancellationRequested();
             if (overview is not null)
@@ -1372,7 +1387,7 @@ public sealed class ScanWindow : Window
             var expandedNodes = new HashSet<int>();
             if (_historyPreview is not null) CollectExpandedPreviewNodes(_tree, expandedNodes);
             _historyPreview = null;
-            _chartCancellation?.Cancel(); ++_chartRequest; _chartSummaries.Clear(); CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false; _report = report; SetHistoryRecord(report.RootPath, report.FinishedUtc); if (_resultFilterPanel is not null) _resultFilterPanel.IsEnabled = true; _allocatedColumn.Visibility = report.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed; _children = index.Children;
+            _chartCancellation?.Cancel(); ++_chartRequest; _chartSummaries.Clear(); CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false; _report = report; SetHistoryRecord(report.RootPath, report.FinishedUtc); if (_resultFilterButton is not null) _resultFilterButton.IsEnabled = true; _allocatedColumn.Visibility = report.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed; _children = index.Children;
             if (report.RootPath == ComputerScanner.SelectionName && _children.TryGetValue(0, out var drivesInOrder))
                 drivesInOrder.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path)); _directDirectoryCounts = index.DirectDirectories; _path.Text = _scanTarget;
             _fileDetailsPath = report.FileDetailsPath; _fileDetailsReport = report.FileDetailsPath is null ? null : report;
