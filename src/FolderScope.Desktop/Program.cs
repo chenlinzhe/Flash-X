@@ -35,11 +35,12 @@ public static class Program
         RecordLifecycle("starting");
         AppDomain.CurrentDomain.UnhandledException += (_, e) => RecordLifecycle("unhandled-" + e.ExceptionObject.GetType().Name);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => RecordLifecycle("process-exit-code-" + Environment.ExitCode);
-        try { ResponsivenessWatchdog.Start(); }
-        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
-        { MessageBox.Show("无响应保护未能启动：" + ex.Message, "Flash-X"); return; }
+        var protection = Task.Run(ResponsivenessWatchdog.Start);
         var application = new Application();
         var window = new ScanWindow(args.FirstOrDefault() == "--snapshot" ? null : args.FirstOrDefault(), args.Length == 2 && args[0] == "--snapshot" ? args[1] : null);
+        try { protection.GetAwaiter().GetResult(); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+        { MessageBox.Show("无响应保护未能启动：" + ex.Message, "Flash-X"); return; }
         void ProtectionFailed(string reason) => window.Dispatcher.BeginInvoke(new Action(() => window.ReportProtectionFailure(reason)));
         ResponsivenessWatchdog.ProtectionFailed += ProtectionFailed;
         if (ResponsivenessWatchdog.FailureReason is string failure) window.ReportProtectionFailure(failure);
@@ -50,7 +51,7 @@ public static class Program
     }
 }
 
-public sealed class ScanWindow : Window
+public sealed partial class ScanWindow : Window
 {
     private readonly TextBlock _protectionWarning = new() { TextWrapping = TextWrapping.Wrap, Foreground = Brushes.DarkRed, Visibility = Visibility.Collapsed };
     public void ReportProtectionFailure(string reason)
@@ -141,7 +142,7 @@ public sealed class ScanWindow : Window
 
     public ScanWindow(string? initialPath, string? snapshotPath = null)
     {
-        Title = "Flash-X v2026.12.15.1 · 磁盘空间分析";
+        Title = "Flash-X v2026.12.23.1 · 磁盘空间分析";
         var area = SystemParameters.WorkArea;
         MinWidth = Math.Min(800, area.Width * 0.96);
         MinHeight = Math.Min(530, area.Height * 0.96);
@@ -310,7 +311,13 @@ public sealed class ScanWindow : Window
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             { _status.Text = "扫描记录未读取：" + ex.Message; }
         };
+        DockPanel.SetDock(search, Dock.Left);
         filterRow.Children.Add(search);
+        _recentButton.HorizontalAlignment = HorizontalAlignment.Right;
+        _recentButton.Click += (_, _) => ShowRecentFiles();
+        filterRow.Children.Add(_recentButton);
+        filterRow.SizeChanged += (_, _) =>
+            _searchInput.Width = Math.Clamp(filterRow.ActualWidth - 590, 110, 224);
         filterRow.Height = 28;
         top.Children.Add(filterRow);
         // Compact only the main command rows; preserve settings and chat control sizes.
@@ -402,9 +409,23 @@ public sealed class ScanWindow : Window
         Grid.SetRow(chartSplitter, 3); details.Children.Add(chartSplitter);
         details.Children.Add(chartPanel); Grid.SetRow(_table, 1); details.Children.Add(_table);
         _chart.Selected += node => { if (node.IsDirectory) SelectFolder(node.Id); else _status.Text = node.Path; };
-        outer.Children.Add(body); Content = outer;
+        // First render the interactive controls. Measure the virtualized grid and chat after input.
+        outer.Children.Add(body);
+        Content = outer;
+        if (string.IsNullOrWhiteSpace(initialPath) && string.IsNullOrWhiteSpace(snapshotPath))
+        {
+            body.Visibility = Visibility.Collapsed;
+            ContentRendered += RevealBody;
+            async void RevealBody(object? sender, EventArgs e)
+            {
+                ContentRendered -= RevealBody;
+                await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+                if (IsLoaded) body.Visibility = Visibility.Visible;
+            }
+        }
         foreach (var (title, member) in new[] { ("名称", "Name"), ("大小", "Size") })
             _table.Columns.Add(new DataGridTextColumn { Header = title, MinWidth = title == "名称" ? 120 : 80, Binding = new Binding(member), SortMemberPath = member == "Size" ? "SizeValue" : member, Width = title == "名称" ? new DataGridLength(1, DataGridLengthUnitType.Star) : DataGridLength.Auto });
+        _table.Columns.Add(_recentColumn);
         _table.Columns.Add(_allocatedColumn);
         var percentFactory = new FrameworkElementFactory(typeof(Grid));
         var percentBar = new FrameworkElementFactory(typeof(ProgressBar));
@@ -464,7 +485,7 @@ public sealed class ScanWindow : Window
         };
         openDirectory.Click += (_, _) => { if (contextDirectory is not null) OpenInExplorer(contextDirectory.Path); };
         AddAnalysisActions(directoryMenu, () => contextDirectory);
-        Closing += (_, _) => { _analysisChat.Cancel(); CancelFolderBrowse(); _cancellation?.Cancel(); _chartCancellation?.Cancel(); ++_chartRequest; };
+        Closing += (_, _) => { _recentCancellation?.Cancel(); _analysisChat.Cancel(); CancelFolderBrowse(); _cancellation?.Cancel(); _chartCancellation?.Cancel(); ++_chartRequest; };
         _cancel.IsEnabled = _export.IsEnabled = false;
         _summary.Text = "选择目录后开始扫描";
         try
@@ -493,8 +514,10 @@ public sealed class ScanWindow : Window
         { _status.Text = "设置未恢复：" + ex.Message; }
         if (!string.IsNullOrWhiteSpace(snapshotPath)) Loaded += async (_, _) => await LoadReport(snapshotPath);
         if (!string.IsNullOrWhiteSpace(initialPath)) { SetTargetPath(initialPath); Loaded += async (_, _) => await StartScan(); }
-        else if (string.IsNullOrWhiteSpace(snapshotPath)) Loaded += async (_, _) =>
+        else if (string.IsNullOrWhiteSpace(snapshotPath)) ContentRendered += RestoreLatest;
+        async void RestoreLatest(object? sender, EventArgs e)
         {
+            ContentRendered -= RestoreLatest;
             try
             {
                 await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
@@ -504,13 +527,14 @@ public sealed class ScanWindow : Window
                 if (latest is not null)
                 {
                     searchButton.IsEnabled = true;
+                    if (_searchInput.Text.Length > 0 || _resultMinimumMiB.Text.Length > 0) filterDelay.Start();
                     try { await LoadReport(latest, automatic: true); }
                     finally { searchButton.IsEnabled = _report is not null; }
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { _status.Text = "上次结果未恢复：" + ex.Message; }
-        };
+        }
     }
 
     private readonly TextBox _detailMinimum = new() { Height = 32, Text = "1", Width = 54, HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, ToolTip = "估算只累计大于此 MiB 的文件；默认 1 MiB。输入 0 则包含全部文件。" };
@@ -623,6 +647,7 @@ public sealed class ScanWindow : Window
                 drivesInOrder.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path)); _directDirectoryCounts = index.DirectDirectories;
             _fileDetailsPath = report.FileDetailsPath; _fileDetailsReport = report.FileDetailsPath is null ? null : report;
             _loadedSnapshot = null;
+            _ = UpdateRecentFiles(report);
             livePreview.Dispose();
             _tree.Items.Clear(); var root = TreeNode(_report.Root); _tree.Items.Add(root); root.IsExpanded = true; root.IsSelected = true;
             _summary.Text = (_report.Complete ? "" : "部分结果 · ") + (minimumMiB == 0 ? "完整统计（包含全部文件）" : $"快速估算（仅累计 > {minimumMiB} MiB 文件）") + $" · {DisplayNodeSize(_report.Root, _report.MinimumFileBytes)}  ·  {_report.Root.TotalFiles:N0} 个文件  ·  {_report.Root.TotalDirectories:N0} 个子目录";
@@ -678,7 +703,7 @@ public sealed class ScanWindow : Window
             try { item.IsSelected = true; }
             finally { _selectingTreeContext = false; }
         };
-        if (_children.GetValueOrDefault(node.Id)?.Any(n => n.IsDirectory) == true)
+        if (_directDirectoryCounts.GetValueOrDefault(node.Id) > 0)
         {
             item.Items.Add("…");
             item.Expanded += (_, e) =>
@@ -742,12 +767,21 @@ public sealed class ScanWindow : Window
         _selectedPath.Text = node.Path == "shell:MyComputerFolder" ? "整个电脑" : node.Path;
         var page = (_children.GetValueOrDefault(id) ?? []).Where(_nameFilter).Skip(pageOffset).Take(FolderPageSize + 1).ToList();
         var hasMore = page.Count > FolderPageSize;
-        _table.ItemsSource = page.Take(FolderPageSize).Select(n => new NodeRow(n, PercentBase(_report, n, node.TotalBytes), _directDirectoryCounts.GetValueOrDefault(n.Id), _report.MeasuresAllocatedSpace, _report.MinimumFileBytes)).ToList();
+        SetRows(page.Take(FolderPageSize).Select(n => new NodeRow(n, PercentBase(_report, n, node.TotalBytes), _directDirectoryCounts.GetValueOrDefault(n.Id), _report.MeasuresAllocatedSpace, _report.MinimumFileBytes)).ToList());
         _folderPrevious.IsEnabled = pageOffset > 0; _folderNext.IsEnabled = hasMore;
         _folderPageLabel.Text = $"第{pageOffset / FolderPageSize + 1}页 · {Math.Min(page.Count, FolderPageSize):N0}项";
         _folderPager.Visibility = pageOffset > 0 || hasMore ? Visibility.Visible : Visibility.Collapsed;
+        RefreshChart();
+        if (_filterDescription.Length > 0) _selectedPath.Text += " · 列表筛选：" + _filterDescription + "（统计和图表为全部项）";
+        BeginFolderFiles(0);
+    }
+    private void RefreshChart()
+    {
         _chartCancellation?.Cancel();
         var request = ++_chartRequest;
+        if (_report is null || _chartRow.Height.Value == 0) return;
+        var id = _currentFolderId;
+        var node = _report.Nodes[id];
         if (_chartSummaries.TryGetValue(id, out var summary)) _chart.SetSummary(summary);
         else
         {
@@ -761,8 +795,6 @@ public sealed class ScanWindow : Window
             }
             _ = PrepareChart(_report, id, request, chartNodes, _chartCancellation);
         }
-        if (_filterDescription.Length > 0) _selectedPath.Text += " · 列表筛选：" + _filterDescription + "（统计和图表为全部项）";
-        BeginFolderFiles(0);
     }
     private void CancelFolderBrowse()
     {
@@ -793,8 +825,8 @@ public sealed class ScanWindow : Window
             var directoryRows = (_children.GetValueOrDefault(id) ?? []).Where(_nameFilter)
                 .Skip(directoryOffset).Take(FolderPageSize);
             var fileRows = page.Files.Where(_nameFilter);
-            _table.ItemsSource = directoryRows.Concat(fileRows)
-                .Select(n => new NodeRow(n, PercentBase(report, n, report.Nodes[id].TotalBytes), _directDirectoryCounts.GetValueOrDefault(n.Id), report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList();
+            SetRows(directoryRows.Concat(fileRows)
+                .Select(n => new NodeRow(n, PercentBase(report, n, report.Nodes[id].TotalBytes), _directDirectoryCounts.GetValueOrDefault(n.Id), report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList());
             _filePrevious.IsEnabled = offset > 0; _fileNext.IsEnabled = page.HasMore;
             _filePageLabel.Text = $"文件第{offset / 1000 + 1}页 · 读取{page.Files.Count:N0}项（排序和文件筛选仅当前页）";
             _filePager.Visibility = page.Files.Count > 0 || offset > 0 || page.HasMore ? Visibility.Visible : Visibility.Collapsed;
@@ -952,7 +984,7 @@ public sealed class ScanWindow : Window
             token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(report, _report) || id != _currentFolderId) return;
             var rows = page.Files.Where(_nameFilter).Select(n => new NodeRow(n, PercentBase(report, n, 0), 0, storedPath is not null && report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList();
-            _table.ItemsSource = rows; _folderPager.Visibility = Visibility.Collapsed;
+            SetRows(rows); _folderPager.Visibility = Visibility.Collapsed;
             _detailPageFolder = pageOffset.HasValue ? id : -1; _detailPageOffset = pageOffset ?? 0; _detailHasMore = page.Truncated;
             _selectedPath.Text = path + (storedPath is null ? " · 实时文件明细（不属于扫描快照）" : pageOffset.HasValue ? $" · 扫描明细第{pageOffset.Value / 1000 + 1}页（扫描顺序，排序仅当前页）" : " · 扫描时保存的文件明细（大小前1000项）");
             if (_filterDescription.Length > 0) _selectedPath.Text += " · 仅筛选本次读取的至多1000项：" + _filterDescription + "（不代表全部文件的匹配结果）";
@@ -1059,6 +1091,8 @@ public sealed class ScanWindow : Window
         text.AppendLine($"扫描时间：{report.FinishedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}。整份扫描{(report.Complete ? "完整" : "有未读项目")}。材料来自快照，未读取文件内容。");
         if (report.MinimumFileBytes > 0)
             text.AppendLine($"快速估算仅计入逻辑长度严格大于 {report.MinimumFileBytes} 字节的文件。目录统计仅覆盖计入项，零值无法证明目录为空。");
+        if (_recent is { } recent && ReferenceEquals(report, _report) && recent.BytesFor(node) is long recentBytes)
+            text.AppendLine($"扫描前 7 天内新建文件逻辑大小：{FormatBytes(recentBytes)}（按创建时间，目录含子目录，仅已统计项，不能推算净增长或释放量）。");
         if (node.HardLinkDuplicate)
             text.AppendLine("此路径为重复硬链接，去重累计占用已计入其他路径。");
         if (node.IsDirectory && _children.TryGetValue(node.Id, out var children) && children.Count > 0)
@@ -1105,15 +1139,18 @@ public sealed class ScanWindow : Window
     {
         _chartRow.MinHeight = visible ? 140 : 0;
         _chartRow.Height = new GridLength(visible ? 220 : 0);
+        RefreshChart();
         _chartSplitterRow.Height = new GridLength(visible ? 6 : 0);
         foreach (UIElement child in _details.Children)
             if (Grid.GetRow(child) >= 2) child.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
     }
     private void SetProgress(bool running)
     {
-        _progress.IsIndeterminate = false;
-        _progress.Value = 0;
-        _progress.Visibility = Visibility.Collapsed;
+        _recentButton.Visibility = running || _report is null ? Visibility.Collapsed : Visibility.Visible;
+        if (running) _recentColumn.Visibility = Visibility.Collapsed;
+        else if (_recent is { FileCount: > 0 } recent) ShowRecentColumn(recent);
+        _progress.IsIndeterminate = running;
+        _progress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
     }
     private void ConfigureNameFilter()
     {
@@ -1301,7 +1338,8 @@ public sealed class ScanWindow : Window
         SetProgress(true);
         try
         {
-            var stamp = ScanHistoryOverview.SnapshotStamp(snapshotFile);
+            var stamp = await Task.Run(() => ScanHistoryOverview.SnapshotStamp(snapshotFile), token);
+            token.ThrowIfCancellationRequested();
             if (_loadedSnapshot is { } loaded
                 && string.Equals(loaded.Path, snapshotFile, StringComparison.OrdinalIgnoreCase)
                 && (loaded.Length, loaded.WriteUtc) == stamp)
@@ -1391,6 +1429,7 @@ public sealed class ScanWindow : Window
             if (report.RootPath == ComputerScanner.SelectionName && _children.TryGetValue(0, out var drivesInOrder))
                 drivesInOrder.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path)); _directDirectoryCounts = index.DirectDirectories; _path.Text = _scanTarget;
             _fileDetailsPath = report.FileDetailsPath; _fileDetailsReport = report.FileDetailsPath is null ? null : report;
+            _ = UpdateRecentFiles(report);
             _tree.Items.Clear();
             var root = TreeNode(report.Root);
             _tree.Items.Add(root);
@@ -1496,7 +1535,7 @@ public sealed class ScanWindow : Window
         if (report.MinimumFileBytes > 0) _selectedPath.Text += $" · 快速估算门槛 > {report.MinimumFileBytes / 1048576} MiB，估算仅累计符合门槛的文件";
         if (_filterDescription.Length > 0)
             _selectedPath.Text += " · 列表筛选：" + (_filterExclude ? "排除 " : "") + _filterDescription + "（扫描总量和导出为全部项）";
-        _table.ItemsSource = rows; _folderPager.Visibility = Visibility.Collapsed;
+        SetRows(rows); _folderPager.Visibility = Visibility.Collapsed;
         _filePager.Visibility = Visibility.Collapsed;
         _status.Text = (globalSize ? "筛选完成 · 显示 " : "报表已生成 · 显示 ") + rows.Count.ToString("N0") + " 项" + (rows.Count == 10000 ? "（显示上限 10,000 项）" : "");
         if (missingDetails is not null) _status.Text += " · 仅筛选目录，" + missingDetails;
@@ -1640,6 +1679,8 @@ public sealed class ScanWindow : Window
         public int NameLength => node.Name.Length;
         public string Kind => node.IsDirectory ? "目录" : "文件";
         public long? SizeValue => NodeSizeStatus.SortableBytes(node);
+        public long? RecentBytes { get; set; }
+        public string RecentSize => RecentBytes is long bytes ? FormatBytes(bytes) : "—";
         public string Size => DisplayNodeSize(node, minimumFileBytes);
         public string Allocated => !measuresAllocatedSpace ? "未开启统计" : node.HardLinkDuplicate ? "重复硬链接（已计入其他路径）" : node.TotalAllocatedBytes is long bytes ? FormatBytes(bytes) : "未知（未完整读取）";
         public double? PercentValue => parentBytes > 0 && SizeValue is long bytes ? 100.0 * bytes / parentBytes : null;

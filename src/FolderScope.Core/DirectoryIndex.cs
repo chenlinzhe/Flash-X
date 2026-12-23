@@ -28,11 +28,13 @@ public sealed class DirectoryIndex
             children.Add(node);
             if (node.IsDirectory) index.DirectDirectories[parent] = index.DirectDirectories.GetValueOrDefault(parent) + 1;
         }
+        var sortedLists = 0;
         if (sortChildren) foreach (var children in index.Children.Values)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            CheckBudget();
+            if ((++sortedLists & 1023) == 0) CheckBudget();
             if (sortCancellationToken.IsCancellationRequested) { index.SortingCancelled = true; break; }
+            if (children.Count < 2) continue;
             // Only abort a load here: the partially sorted index is discarded.
             // Scan sorting cancellation keeps every entry and is checked between lists.
             var comparisons = 0;

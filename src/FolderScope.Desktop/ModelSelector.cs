@@ -11,6 +11,7 @@ internal sealed class ModelSelector : ComboBox
     private readonly Func<ModelSettings> _read;
     private readonly Func<ModelSettings, ModelSettings> _save;
     private bool _refreshing;
+    private int _refreshVersion;
     internal event Action<string>? Failure;
     internal event Action<ModelSettings>? DefaultChanged;
 
@@ -38,7 +39,8 @@ internal sealed class ModelSelector : ComboBox
                     ?? throw new InvalidOperationException("该模型配置已变化，请重新选择。");
                 profile.Validate(requireKey: true);
                 var saved = _save(latest.WithProfiles(latest.ModelProfiles!, profile.Key));
-                Display(saved);
+                ++_refreshVersion;
+                Display(saved, ConfiguredProfiles(saved));
                 DefaultChanged?.Invoke(saved);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
@@ -48,25 +50,50 @@ internal sealed class ModelSelector : ComboBox
                 Failure?.Invoke("默认模型未保存：" + ex.Message);
             }
         };
-        Loaded += (_, _) => RefreshModels();
+        Loaded += async (_, _) =>
+        {
+            var version = ++_refreshVersion;
+            try
+            {
+                var (settings, profiles) = await Task.Run(() =>
+                {
+                    var current = _read();
+                    return (current, ConfiguredProfiles(current));
+                });
+                if (version == _refreshVersion && IsLoaded) Display(settings, profiles);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+                or InvalidOperationException or JsonException or Win32Exception)
+            {
+                if (version == _refreshVersion && IsLoaded) Failure?.Invoke("模型配置未读取：" + ex.Message);
+            }
+        };
     }
 
     internal void RefreshModels()
     {
-        try { Display(_read()); }
+        ++_refreshVersion;
+        try
+        {
+            var settings = _read();
+            Display(settings, ConfiguredProfiles(settings));
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or JsonException)
         { Failure?.Invoke("模型配置未读取：" + ex.Message); }
     }
 
-    private void Display(ModelSettings settings)
+    private static ModelProfile[] ConfiguredProfiles(ModelSettings settings) =>
+        settings.ModelProfiles!.Where(profile => profile.IsConfigured)
+            .OrderBy(profile => profile.ProviderName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(profile => profile.DisplayName, StringComparer.OrdinalIgnoreCase).ToArray();
+
+    private void Display(ModelSettings settings, ModelProfile[] profiles)
     {
         _refreshing = true;
         try
         {
-            ItemsSource = settings.ModelProfiles!.Where(profile => profile.IsConfigured)
-                .OrderBy(profile => profile.ProviderName, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(profile => profile.DisplayName, StringComparer.OrdinalIgnoreCase).ToArray();
+            ItemsSource = profiles;
             SelectedItem = settings.ModelProfiles!.FirstOrDefault(profile => profile.Key == settings.DefaultProfileKey);
             ToolTip = SelectedItem is ModelProfile model
                 ? model.Label + " · 点击切换默认模型"

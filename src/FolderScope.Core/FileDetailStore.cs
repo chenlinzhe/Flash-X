@@ -173,6 +173,47 @@ public sealed class FileDetailStore : IDisposable
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         ReadHeader(stream, expectedStoreId);
     }
+    // Retain only the last verified index. Recheck the bytes even when a replacement preserves timestamps.
+    private sealed record CachedIndex(Guid StoreId, long DataStart, byte[] ContentHash, DetailIndex Index);
+    private static CachedIndex? _lastIndex;
+
+    private static DetailIndex? ReadVerifiedIndex(FileStream indexStream, FileStream dataStream,
+        Guid? expectedStoreId, long dataStart, CancellationToken token)
+    {
+        if (indexStream.Length > 8 * 1024 * 1024) return null;
+        var length = (int)indexStream.Length;
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            var bytes = buffer.AsSpan(0, length);
+            for (var offset = 0; offset < length; offset += 65536)
+            {
+                token.ThrowIfCancellationRequested();
+                indexStream.ReadExactly(bytes.Slice(offset, Math.Min(65536, length - offset)));
+            }
+            var ticks = File.GetLastWriteTimeUtc(dataStream.SafeFileHandle).Ticks;
+            var hash = expectedStoreId.HasValue ? System.Security.Cryptography.SHA256.HashData(bytes) : null;
+            token.ThrowIfCancellationRequested();
+            var cached = Volatile.Read(ref _lastIndex);
+            if (cached is not null && cached.StoreId == expectedStoreId && cached.DataStart == dataStart
+                && cached.Index.Length == dataStream.Length && cached.Index.LastWriteTicks == ticks
+                && cached.ContentHash.AsSpan().SequenceEqual(hash))
+                return cached.Index;
+
+            var index = JsonSerializer.Deserialize<DetailIndex>(bytes);
+            token.ThrowIfCancellationRequested();
+            if (index is null || index.Length != dataStream.Length || index.LastWriteTicks != ticks
+                || index.Ranges is null || index.Version != 1 || index.Digest is null
+                || !CoversAllRecords(index, dataStart, token)
+                || !string.Equals(index.Digest, ComputeDigest(index, token), StringComparison.Ordinal))
+                return null;
+            if (expectedStoreId is Guid id && hash is not null)
+                Volatile.Write(ref _lastIndex, new CachedIndex(id, dataStart, hash, index));
+            return index;
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
     private static IEnumerable<string> ReadDirectoryLines(string path, int parentId, CancellationToken token, Guid? expectedStoreId)
     {
         token.ThrowIfCancellationRequested();
@@ -186,11 +227,8 @@ public sealed class FileDetailStore : IDisposable
             {
                 token.ThrowIfCancellationRequested();
                 using var indexStream = new FileStream(indexPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                var index = indexStream.Length <= 8 * 1024 * 1024 ? JsonSerializer.Deserialize<DetailIndex>(indexStream) : null;
-                token.ThrowIfCancellationRequested();
-                if (index is not null && index.Length == stream.Length && index.LastWriteTicks == File.GetLastWriteTimeUtc(path).Ticks
-                    && index.Ranges is not null && index.Version == 1 && index.Digest is not null
-                    && CoversAllRecords(index, dataStart, token) && string.Equals(index.Digest, ComputeDigest(index, token), StringComparison.Ordinal))
+                var index = ReadVerifiedIndex(indexStream, stream, expectedStoreId, dataStart, token);
+                if (index is not null)
                     ranges = index.Ranges.GetValueOrDefault(parentId) ?? [];
             }
         }
@@ -262,7 +300,7 @@ public sealed class FileDetailStore : IDisposable
         }
         return new(files, false);
     }
-    public static StoredFilePage ReadLargest(string path, int parentId, int limit = 1000, CancellationToken cancellationToken = default, Guid? expectedStoreId = null)
+    public static StoredFilePage ReadLargest(string path, int parentId, int limit = 1000, CancellationToken cancellationToken = default, Guid? expectedStoreId = null, Func<ScanNode, bool>? filter = null)
     {
         if (limit < 1 || limit > 10000) throw new ArgumentOutOfRangeException(nameof(limit));
         cancellationToken.ThrowIfCancellationRequested();
@@ -278,7 +316,7 @@ public sealed class FileDetailStore : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             var node = JsonSerializer.Deserialize<ScanNode>(line) ?? throw new InvalidDataException("Empty file record.");
             ValidateFileRecord(node);
-            if (node.ParentId != parentId) continue;
+            if (node.ParentId != parentId || (filter is not null && !filter(node))) continue;
             matched++;
             if (heap.Count < limit) heap.Enqueue(node, node);
             else if (Compare(node, heap.Peek()) < 0) { heap.Dequeue(); heap.Enqueue(node, node); }

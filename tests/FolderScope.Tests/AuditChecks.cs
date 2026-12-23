@@ -462,6 +462,52 @@ internal static class AuditChecks
                 Require(report.Cancelled && !report.Complete && report.Root.TotalBytes == 7,
                     "Late cancellation lost or discarded previously read bytes");
             });
+            Check("recent creation window keeps direct totals disjoint and includes nested folders", () =>
+            {
+                var end = new DateTime(2026, 12, 20, 12, 0, 0, DateTimeKind.Utc);
+                var report = new ScanReport { RootPath = fixture, FinishedUtc = end };
+                report.Nodes.Add(new ScanNode { Name = "root", Path = fixture, IsDirectory = true, TotalFiles = 6, TotalBytes = 33 });
+                report.Nodes.Add(new ScanNode { Id = 1, ParentId = 0, Name = "a", Path = "a", IsDirectory = true });
+                report.Nodes.Add(new ScanNode { Id = 2, ParentId = 1, Name = "b", Path = "b", IsDirectory = true });
+                void FileNode(int parent, string name, DateTime? created, long bytes)
+                {
+                    report.Nodes.Add(new ScanNode { Id = report.Nodes.Count, ParentId = parent, Name = name,
+                        Path = name, TotalBytes = bytes, OwnBytes = bytes, TotalFiles = 1, CreatedUtc = created, ModifiedUtc = end });
+                }
+                FileNode(1, "boundary", end.AddDays(-7), 5);
+                FileNode(1, "old", end.AddDays(-7).AddTicks(-1), 9);
+                FileNode(2, "now", end, 8);
+                FileNode(2, "future", end.AddTicks(1), 7);
+                FileNode(2, "zero", end, 0);
+                FileNode(2, "no-date", null, 4);
+                var recent = RecentFiles.Calculate(report);
+                Require(recent.TotalBytes == 13 && recent.FileCount == 3 && recent.Partial && recent.MissingDates == 1,
+                    "Wrong creation window or missing date classification");
+                Require(recent.Groups.Sum(g => g.Bytes) == 13 && recent.Groups.First().Directory.Id == 2
+                    && recent.BytesFor(report.Nodes[1]) == 13 && recent.BytesFor(report.Nodes[2]) == 8,
+                    "Direct ranking double counted nested data");
+                Require(recent.Largest.Select(f => f.Name).SequenceEqual(new[] { "now", "boundary", "zero" }),
+                    "Modified dates leaked into recent creation ranking");
+            });
+            Check("recent files agree for memory and disk, detect missing details and cancellation", () =>
+            {
+                var path = Path.Combine(scratch, "recent.jsonl");
+                ScanReport disk;
+                using (var store = new FileDetailStore(path))
+                    disk = new DirectoryScanner().Scan(fixture, retainFileNodes: false, fileDetails: store, minimumFileBytes: 4);
+                var memory = new DirectoryScanner().Scan(fixture, minimumFileBytes: 4);
+                foreach (var report in new[] { disk, memory })
+                {
+                    var recent = RecentFiles.Calculate(report);
+                    Require(recent.FileCount == 2 && recent.TotalBytes == 12 && recent.Groups.Count == 2,
+                        "Stored and in-memory creation totals disagree");
+                    try { RecentFiles.Calculate(report, new CancellationToken(true)); throw new Exception("Cancellation ignored"); }
+                    catch (OperationCanceledException) { }
+                }
+                disk.FileDetailsPath = null;
+                try { RecentFiles.Calculate(disk); throw new Exception("Missing data treated as zero"); }
+                catch (InvalidDataException) { }
+            });
             Check("first enumeration failure is not a verified empty directory", () =>
             {
                 var root = Path.Combine(scratch, "first-enumeration");
