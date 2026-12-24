@@ -142,7 +142,7 @@ public sealed partial class ScanWindow : Window
 
     public ScanWindow(string? initialPath, string? snapshotPath = null)
     {
-        Title = "Flash-X v2026.12.23.1 · 磁盘空间分析";
+        Title = "Flash-X v2026.12.24.2 · 磁盘空间分析";
         var area = SystemParameters.WorkArea;
         MinWidth = Math.Min(800, area.Width * 0.96);
         MinHeight = Math.Min(530, area.Height * 0.96);
@@ -233,14 +233,14 @@ public sealed partial class ScanWindow : Window
         AddRight(_export); AddRight(_cancel); AddRight(_scan);
         AddRight(new TextBlock { Text = "MiB", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(5, 0, 2, 0) });
         AddRight(_detailMinimum);
-        AddRight(new TextBlock { Text = "快速估算 >", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 6, 0) });
+        AddRight(new TextBlock { Text = "只统计文件 >", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 6, 0) });
         _export.ToolTip = "导出 AI 分析摘要（包含最大目录、最大文件及异常说明），或保存 JSON/CSV/XML 扫描统计。";
         scanBar.Children.Add(_path);
         top.Children.Add(scanBar);
         var search = new StackPanel { Orientation = Orientation.Horizontal };
         search.Children.Add(new TextBlock { Text = "名称", VerticalAlignment = VerticalAlignment.Center });
         search.Children.Add(_searchInput);
-        search.Children.Add(new TextBlock { Text = "大于", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) });
+        search.Children.Add(new TextBlock { Text = "结果大于", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) });
         search.Children.Add(_resultMinimumMiB);
         search.Children.Add(new TextBlock { Text = "MiB", VerticalAlignment = VerticalAlignment.Center });
         var searchButton = MakeButton("筛选");
@@ -537,7 +537,7 @@ public sealed partial class ScanWindow : Window
         }
     }
 
-    private readonly TextBox _detailMinimum = new() { Height = 32, Text = "1", Width = 54, HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, ToolTip = "估算只累计大于此 MiB 的文件；默认 1 MiB。输入 0 则包含全部文件。" };
+    private readonly TextBox _detailMinimum = new() { Height = 32, Text = "1", Width = 54, HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, ToolTip = "启动扫描前设置。只累计并记录严格大于此大小的文件，仍会遍历目录。输入 0 包含全部文件。" };
     private async Task StartScan()
     {
         if (_busy) return;
@@ -546,17 +546,24 @@ public sealed partial class ScanWindow : Window
             || minimumMiB < 0 || minimumMiB > long.MaxValue / 1048576)
         { _status.Text = "请输入快速估算门槛的非负整数 MiB；默认 1。"; return; }
         if (ResponsivenessWatchdog.FailureReason is string protectionFailure) { ReportProtectionFailure(protectionFailure); return; }
-        CancelFolderBrowse(); string? diskPath = null;
+        var interruptedRecent = _recentCancellation is not null ? _report : null;
+        _recentCancellation?.Cancel();
+        CancelFolderBrowse();
+        string? diskPath = null;
         _busy = true; _scan.IsEnabled = false; _export.IsEnabled = false; _cancel.IsEnabled = true;
         _cancellation = new CancellationTokenSource();
-        _summary.Text = _report is null ? "扫描中…" : "扫描中…（下方暂保留上次结果）"; _status.Text = "正在读取目录和文件元数据";
+        _detailMinimum.IsEnabled = false;
+        var scanMode = minimumMiB == 0 ? "统计全部文件" : $"只统计 > {minimumMiB:N0} MiB 的文件";
+        _summary.Text = $"扫描中 · {scanMode}" + (_report is null ? "" : " · 右侧暂保留上次结果");
+        _status.Text = "正在读取目录和文件元数据";
         SetProgress(true);
         var scanCancellation = _cancellation;
         using var livePreview = new LiveScanPreview(_tree);
         using var progress = new ThrottledScanProgress(p =>
         {
             if (_cancellation != scanCancellation || scanCancellation.IsCancellationRequested) return;
-            _status.Text = $"已发现 {p.Entries:N0} 项：{p.Path}";
+            var excluded = minimumMiB > 0 ? $" · 跳过小文件 {p.ExcludedFiles:N0} 个" : "";
+            _status.Text = $"本盘已遍历 {p.Entries:N0} 项 · 计入 {p.IncludedFiles:N0} 个文件{excluded} · {p.Path}";
             _status.ToolTip = p.Path + "\n点击查看已完成扫描的问题明细";
         });
         try
@@ -669,7 +676,18 @@ public sealed partial class ScanWindow : Window
             _status.Text = ex.Message + (_report is null ? "" : " · 上次结果目录：" + _report.RootPath);
         }
         finally
-        { _busy = false; _scan.IsEnabled = true; _export.IsEnabled = _report != null; _cancel.IsEnabled = false; _cancellation.Dispose(); _cancellation = null; SetProgress(false); BeginFolderFiles(0); }
+        {
+            _busy = false;
+            _detailMinimum.IsEnabled = _scan.IsEnabled = true;
+            if (interruptedRecent is not null && ReferenceEquals(interruptedRecent, _report))
+                _ = UpdateRecentFiles(interruptedRecent);
+            _export.IsEnabled = _report != null;
+            _cancel.IsEnabled = false;
+            _cancellation.Dispose();
+            _cancellation = null;
+            SetProgress(false);
+            BeginFolderFiles(0);
+        }
     }
     private static TextBlock FolderHeader(TreeViewItem item, string text)
     {
@@ -1092,7 +1110,8 @@ public sealed partial class ScanWindow : Window
         if (report.MinimumFileBytes > 0)
             text.AppendLine($"快速估算仅计入逻辑长度严格大于 {report.MinimumFileBytes} 字节的文件。目录统计仅覆盖计入项，零值无法证明目录为空。");
         if (_recent is { } recent && ReferenceEquals(report, _report) && recent.BytesFor(node) is long recentBytes)
-            text.AppendLine($"扫描前 7 天内新建文件逻辑大小：{FormatBytes(recentBytes)}（按创建时间，目录含子目录，仅已统计项，不能推算净增长或释放量）。");
+            text.AppendLine($"扫描前 7 天内新建文件逻辑大小：{FormatBytes(recentBytes)}（按创建时间，目录含子目录，仅已统计项，不能推算净增长或释放量）。"
+                + (recent.CheckedUtc is DateTime time ? $"此项按 {time.ToLocalTime():yyyy-MM-dd HH:mm} 复核原清单的结果计算。" : ""));
         if (node.HardLinkDuplicate)
             text.AppendLine("此路径为重复硬链接，去重累计占用已计入其他路径。");
         if (node.IsDirectory && _children.TryGetValue(node.Id, out var children) && children.Count > 0)
@@ -1601,6 +1620,9 @@ public sealed partial class ScanWindow : Window
     private sealed class LiveScanPreview : IDisposable
     {
         private readonly System.Collections.Concurrent.ConcurrentQueue<ScanPreview> _pending = new();
+        // The single scan worker admits each preview once and reserves its completion update.
+        private readonly HashSet<string> _waiting = new(StringComparer.Ordinal);
+        private int _remaining = 3000;
         private readonly Dictionary<string, TreeViewItem> _items = new(StringComparer.OrdinalIgnoreCase);
         private readonly System.Windows.Threading.DispatcherTimer _timer;
         private readonly TreeViewItem _root = new() { Header = "扫描中 · 实时目录（数字为已读直属文件，最多预览3000项；结束后显示完整结果）", IsExpanded = true };
@@ -1614,7 +1636,18 @@ public sealed partial class ScanWindow : Window
         }
         public void Publish(ScanPreview value)
         {
-            if (_pending.Count < 4096) _pending.Enqueue(value);
+            if (value.ParentPath is not null)
+            {
+                if (value.Enumerated && _waiting.Remove(value.Path))
+                {
+                    _pending.Enqueue(value);
+                    return;
+                }
+                if (_remaining == 0) return;
+                _remaining--;
+                if (!value.Enumerated) _waiting.Add(value.Path);
+            }
+            _pending.Enqueue(value);
         }
         private void Drain()
         {
@@ -1622,7 +1655,6 @@ public sealed partial class ScanWindow : Window
             {
                 if (!_items.TryGetValue(entry.Path, out var item))
                 {
-                    if (_items.Count >= 3000) continue;
                     item = new TreeViewItem(); _items.Add(entry.Path, item);
                     if (entry.ParentPath is not null && _items.TryGetValue(entry.ParentPath, out var parent)) parent.Items.Add(item);
                     else { _root.Items.Add(item); item.IsExpanded = true; }

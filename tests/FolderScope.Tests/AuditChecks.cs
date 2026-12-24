@@ -508,6 +508,46 @@ internal static class AuditChecks
                 try { RecentFiles.Calculate(disk); throw new Exception("Missing data treated as zero"); }
                 catch (InvalidDataException) { }
             });
+            Check("refresh removes deleted recent files and re-ranks retained paths without changing the snapshot", () =>
+            {
+                foreach (var mode in new[] { "memory", "disk" })
+                {
+                    var root = Directory.CreateDirectory(Path.Combine(scratch, "refresh-" + mode));
+                    var sub = root.CreateSubdirectory("nested");
+                    var removed = Path.Combine(root.FullName, "removed.bin");
+                    var resized = Path.Combine(sub.FullName, "resized.bin");
+                    var smaller = Path.Combine(sub.FullName, "smaller.bin");
+                    File.WriteAllBytes(removed, new byte[12]);
+                    File.WriteAllBytes(resized, new byte[6]);
+                    File.WriteAllBytes(smaller, new byte[8]);
+                    ScanReport report;
+                    using (var store = mode == "disk" ? new FileDetailStore(Path.Combine(scratch, "refresh.jsonl")) : null)
+                        report = new DirectoryScanner().Scan(root.FullName, retainFileNodes: store is null,
+                            fileDetails: store, minimumFileBytes: 4);
+                    var folder = report.Nodes.Single(n => n.Name == "nested");
+                    var original = RecentFiles.Calculate(report);
+                    File.Delete(removed);
+                    using (var stream = File.OpenWrite(resized)) stream.SetLength(11);
+                    using (var stream = File.OpenWrite(smaller)) stream.SetLength(4);
+                    File.WriteAllBytes(Path.Combine(root.FullName, "after-scan.bin"), new byte[20]);
+                    var updated = RecentFiles.Refresh(report);
+                    Require(updated.MissingFiles == 1 && updated.OutsideCriteria == 1 && updated.UnavailableFiles == 0
+                        && updated.TotalBytes == 11 && updated.FileCount == 1 && updated.CheckedUtc.HasValue,
+                        "Refresh failed to remove deleted and subthreshold paths " + mode);
+                    Require(updated.Groups.Single().Directory == folder && updated.Largest.Single().Path == resized
+                        && updated.BytesFor(report.Root) == 11 && updated.BytesFor(folder) == 11,
+                        "Updated ranking and ancestor totals disagree " + mode);
+                    var details = updated.FolderFiles(report, folder.Id, report.Nodes.Where(n => n.ParentId == folder.Id), default);
+                    Require(details.Single().TotalBytes == 11 && original.TotalBytes == 26
+                        && RecentFiles.Calculate(report).TotalBytes == 26, "Drill-down or original snapshot changed " + mode);
+                    File.Delete(resized);
+                    var empty = RecentFiles.Refresh(report);
+                    Require(empty.FileCount == 0 && empty.Largest.Count == 0 && empty.Groups.Count == 0
+                        && empty.BytesFor(report.Root) is null, "Empty refreshed view retained old rows");
+                    try { RecentFiles.Refresh(report, new CancellationToken(true)); throw new Exception("Refresh ignored cancellation"); }
+                    catch (OperationCanceledException) { }
+                }
+            });
             Check("first enumeration failure is not a verified empty directory", () =>
             {
                 var root = Path.Combine(scratch, "first-enumeration");
@@ -592,6 +632,48 @@ internal static class AuditChecks
                     Require(report.Complete && report.Root.TotalBytes == 12 && hits.Count == 1 && hits[0] == report.Root,
                         mode + ": directory assembled from smaller files missing at exact threshold");
                 }
+            });
+            Check("quick estimate filters at the exact MiB boundary and keeps nested matches", () =>
+            {
+                const long mib = 1L << 20;
+                var root = Path.Combine(scratch, "mib");
+                var child = Directory.CreateDirectory(Path.Combine(root, "child"));
+                foreach (var size in new[] { mib - 1, mib, mib + 1 })
+                {
+                    using var stream = File.Create(Path.Combine(size > mib ? child.FullName : root, $"{size}.bin"));
+                    stream.SetLength(size);
+                }
+                foreach (var mode in new[] { "memory", "summary", "disk" })
+                {
+                    var progress = new LatestScanProgress();
+                    var path = Path.Combine(scratch, "mib.jsonl");
+                    using var store = mode == "disk" ? new FileDetailStore(path) : null;
+                    var scan = new DirectoryScanner().Scan(root, progress: progress, minimumFileBytes: mib,
+                        retainFileNodes: mode == "memory", fileDetails: store);
+                    store?.Finish(writeIndex: true);
+                    Require(scan.Complete && scan.Root.TotalBytes == mib + 1 && scan.Root.TotalFiles == 1
+                        && scan.Root.TotalDirectories == 1 && scan.EstimateExcludedFiles == 2,
+                        "Wrong threshold totals in " + mode);
+                    Require(progress.TakeLatest() is { Entries: 5, IncludedFiles: 1, ExcludedFiles: 2 },
+                        "Progress counted excluded files incorrectly in " + mode);
+                    if (store is not null)
+                        Require(FileDetailStore.ReadAllFiles(path, store.StoreId).Single().TotalBytes == mib + 1,
+                            "Wrong stored file at threshold");
+                }
+                Require(new DirectoryScanner().Scan(root, minimumFileBytes: 0).Root.TotalBytes == 3 * mib,
+                    "Full scan missed a boundary file");
+            });
+            Check("cancellation remains responsive when every file is below the cutoff", () =>
+            {
+                var root = Directory.CreateDirectory(Path.Combine(scratch, "only-small"));
+                for (var i = 0; i < 105; i++)
+                    File.WriteAllBytes(Path.Combine(root.FullName, i.ToString()), []);
+                using var stop = new CancellationTokenSource();
+                var report = new DirectoryScanner().Scan(root.FullName, stop.Token,
+                    new CancelQueuedDrive(stop), minimumFileBytes: 1);
+                Require(report.Cancelled && !report.Complete && report.Root.TotalFiles == 0
+                    && report.EstimateExcludedFiles < 100 && NodeSizeStatus.Get(report.Root) == NodeSizeState.Unknown,
+                    "Skipped items bypassed progress or cancellation");
             });
             Check("quick estimate excludes files at or below its threshold", () =>
             {

@@ -282,18 +282,25 @@ public sealed class FileDetailStore : IDisposable
             || (node.HardLinkDuplicate && (node.OwnAllocatedBytes != 0 || node.FileAllocatedBytes is null)))
             throw new InvalidDataException("Invalid file record.");
     }
+    internal static IEnumerable<ScanNode> ReadDirectoryFiles(string path, int parentId, CancellationToken token, Guid? expectedStoreId)
+    {
+        foreach (var line in ReadDirectoryLines(path, parentId, token, expectedStoreId))
+        {
+            token.ThrowIfCancellationRequested();
+            var node = JsonSerializer.Deserialize<ScanNode>(line) ?? throw new InvalidDataException("Empty file record.");
+            ValidateFileRecord(node);
+            if (node.ParentId == parentId) yield return node;
+        }
+    }
+
     public static StoredFilePage ReadPage(string path, int parentId, int offset = 0, int limit = 1000, CancellationToken cancellationToken = default, Guid? expectedStoreId = null)
     {
         if (offset < 0 || limit < 1 || limit > 10000) throw new ArgumentOutOfRangeException(nameof(limit));
         cancellationToken.ThrowIfCancellationRequested();
         var files = new List<ScanNode>();
         var matched = 0L;
-        foreach (var line in ReadDirectoryLines(path, parentId, cancellationToken, expectedStoreId))
+        foreach (var node in ReadDirectoryFiles(path, parentId, cancellationToken, expectedStoreId))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var node = JsonSerializer.Deserialize<ScanNode>(line) ?? throw new InvalidDataException("Empty file record.");
-            ValidateFileRecord(node);
-            if (node.ParentId != parentId) continue;
             if (matched++ < offset) continue;
             if (files.Count == limit) return new(files, true);
             files.Add(node);
@@ -311,12 +318,9 @@ public sealed class FileDetailStore : IDisposable
         }
         var heap = new PriorityQueue<ScanNode, ScanNode>(Comparer<ScanNode>.Create((a, b) => Compare(b, a)));
         var matched = 0L;
-        foreach (var line in ReadDirectoryLines(path, parentId, cancellationToken, expectedStoreId))
+        foreach (var node in ReadDirectoryFiles(path, parentId, cancellationToken, expectedStoreId))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var node = JsonSerializer.Deserialize<ScanNode>(line) ?? throw new InvalidDataException("Empty file record.");
-            ValidateFileRecord(node);
-            if (node.ParentId != parentId || (filter is not null && !filter(node))) continue;
+            if (filter is not null && !filter(node)) continue;
             matched++;
             if (heap.Count < limit) heap.Enqueue(node, node);
             else if (Compare(node, heap.Peek()) < 0) { heap.Dequeue(); heap.Enqueue(node, node); }

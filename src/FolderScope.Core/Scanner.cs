@@ -1,3 +1,5 @@
+using System.IO.Enumeration;
+
 namespace FolderScope.Core;
 
 public sealed class ScanNode
@@ -49,7 +51,11 @@ public sealed class ScanNode
 }
 
 public sealed record ScanIssue(string Path, string Operation, string Message, int? ErrorCode = null);
-public sealed record ScanProgress(int Entries, string Path);
+public sealed record ScanProgress(int Entries, string Path)
+{
+    public long IncludedFiles { get; init; }
+    public long ExcludedFiles { get; init; }
+}
 public sealed record ScanPreview(string Path, string? ParentPath, string Name, long DirectBytes, bool Enumerated, bool Incomplete = false);
 public sealed class ScanReport
 {
@@ -101,8 +107,7 @@ public sealed class DirectoryScanner
 {
     private readonly Func<string, FileSpaceInfo> _readSpace;
     public DirectoryScanner(Func<string, FileSpaceInfo>? readSpace = null) => _readSpace = readSpace ?? FileSpaceReader.Read;
-    private readonly Func<DirectoryInfo, EnumerationOptions, IEnumerable<FileSystemInfo>> _enumerate =
-        static (directory, options) => directory.EnumerateFileSystemInfos("*", options);
+    private readonly Func<DirectoryInfo, EnumerationOptions, IEnumerable<FileSystemInfo>>? _enumerate;
     internal DirectoryScanner(Func<DirectoryInfo, EnumerationOptions, IEnumerable<FileSystemInfo>> enumerate) : this() => _enumerate = enumerate;
     public ScanReport Scan(string rootPath, CancellationToken cancellationToken = default,
         IProgress<ScanProgress>? progress = null, int? maximumNodes = null, long maximumManagedBytes = 8L * 1024 * 1024 * 1024, bool retainFileNodes = true, bool measureAllocatedSpace = false, FileDetailStore? fileDetails = null, long minimumFileBytes = 0, string? excludedDirectory = null, int fileDetailNodeIdOffset = 0, Action<ScanPreview>? preview = null)
@@ -144,6 +149,50 @@ public sealed class DirectoryScanner
         }
         var visitedEntries = 1;
         var lastProgressTick = Environment.TickCount64;
+        long includedFiles = 0;
+        bool VisitEntry()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            visitedEntries++;
+            if (progress is null) return false;
+            var tick = Environment.TickCount64;
+            if (visitedEntries % 100 != 0 && tick - lastProgressTick < 80) return false;
+            lastProgressTick = tick;
+            return true;
+        }
+        void PublishProgress(string path)
+        {
+            progress?.Report(new ScanProgress(visitedEntries, path)
+            {
+                IncludedFiles = includedFiles,
+                ExcludedFiles = report.EstimateExcludedFiles
+            });
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        // Windows supplies file lengths in the directory entry. Skip small files before
+        // allocating a FileInfo or a full path, but still account for progress and cancellation.
+        bool IncludeEntry(ref FileSystemEntry entry)
+        {
+            if (entry.IsDirectory || (entry.Attributes & FileAttributes.ReparsePoint) != 0
+                || entry.Length < 0 || entry.Length > minimumFileBytes) return true;
+            if (VisitEntry()) PublishProgress(entry.ToFullPath());
+            report.EstimateExcludedFiles++;
+            return false;
+        }
+        FileSystemEnumerable<FileSystemInfo>.FindPredicate? earlyFilter =
+            minimumFileBytes > 0 && OperatingSystem.IsWindows() && _enumerate is null ? IncludeEntry : null;
+        IEnumerable<FileSystemInfo> Entries(DirectoryInfo folder)
+        {
+            if (earlyFilter is null)
+                return _enumerate?.Invoke(folder, options) ?? folder.EnumerateFileSystemInfos("*", options);
+            return new FileSystemEnumerable<FileSystemInfo>(folder.FullName,
+                static (ref FileSystemEntry entry) => entry.ToFileSystemInfo(), options)
+            {
+                ShouldIncludePredicate = earlyFilter
+            };
+        }
+
         try
         {
             while (pending.Count > 0)
@@ -154,24 +203,16 @@ public sealed class DirectoryScanner
                 long retainedDirectBytes = 0;
                 try
                 {
-                    foreach (var item in _enumerate(folder, options))
+                    foreach (var item in Entries(folder))
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        visitedEntries++;
-                        var progressTick = Environment.TickCount64;
-                        if (visitedEntries % 100 == 0 || progressTick - lastProgressTick >= 80)
-                        {
-                            lastProgressTick = progressTick;
-                            progress?.Report(new ScanProgress(visitedEntries, item.FullName));
-                            cancellationToken.ThrowIfCancellationRequested();
-                        }
+                        if (VisitEntry()) PublishProgress(item.FullName);
                         if (excludedFullPath is not null && item is DirectoryInfo && IsSamePath(item.FullName, excludedFullPath))
                         {
                             MarkIncomplete(report.Nodes[id], ScanIncompleteReason.ReadError);
                             report.AddIssue(new ScanIssue(excludedFullPath, "scan-cache-excluded", "FF 扫描缓存目录已排除，避免把本次扫描输出再次计入扫描结果。"));
                             continue;
                         }
-                        if (minimumFileBytes > 0 && item is FileInfo thresholdFile)
+                        if (earlyFilter is null && minimumFileBytes > 0 && item is FileInfo thresholdFile)
                         {
                             var belowEstimateThreshold = false;
                             try
@@ -189,6 +230,7 @@ public sealed class DirectoryScanner
                         if ((visitedEntries == 2 || visitedEntries % 256 == 0) && GC.GetTotalMemory(false) >= maximumManagedBytes) throw new ScanMemoryLimitException();
                         if (!retainFileNodes && item is FileInfo compactFile)
                         {
+                            var previousCount = report.Nodes[id].UnlistedFileCount;
                             if (fileDetails is null) AddUnlistedFile(compactFile, report.Nodes[id], report);
                             else
                             {
@@ -210,11 +252,16 @@ public sealed class DirectoryScanner
                                     ? checked(parentNode.TotalAllocatedBytes.Value + detail.TotalAllocatedBytes.Value) : null;
                                 parentNode.UnlistedAllocatedBytes = parentNode.TotalAllocatedBytes;
                             }
+                            includedFiles += report.Nodes[id].UnlistedFileCount - previousCount;
                             continue;
                         }
                         var node = NewNode(item, id, report);
                         report.Nodes.Add(node);
-                        if (!node.IsDirectory) retainedDirectBytes = checked(retainedDirectBytes + node.TotalBytes);
+                        if (!node.IsDirectory)
+                        {
+                            includedFiles += node.TotalFiles;
+                            retainedDirectBytes = checked(retainedDirectBytes + node.TotalBytes);
+                        }
                         else if (preview is not null)
                         {
                             var blocked = node.LinkSkipped || node.Incomplete;
@@ -279,7 +326,11 @@ public sealed class DirectoryScanner
         }
         report.ReleaseAllocationIdentities();
         report.FinishedUtc = DateTime.UtcNow;
-        progress?.Report(new ScanProgress(visitedEntries, fullPath));
+        progress?.Report(new ScanProgress(visitedEntries, fullPath)
+        {
+            IncludedFiles = report.Root.TotalFiles,
+            ExcludedFiles = report.EstimateExcludedFiles
+        });
         return report;
     }
 

@@ -177,6 +177,6 @@ public static class ComputerScanner
 
     private sealed class DriveProgress(IProgress<ScanProgress>? target, string drive, int index, int count) : IProgress<ScanProgress>
     {
-        public void Report(ScanProgress value) => target?.Report(new ScanProgress(value.Entries, $"[{index}/{count}] {drive} · {value.Path}"));
+        public void Report(ScanProgress value) => target?.Report(value with { Path = $"[{index}/{count}] {drive} · {value.Path}" });
     }
 }

@@ -41,6 +41,23 @@ public sealed partial class ScanWindow
         _recentColumn.Visibility = Visibility.Visible;
     }
 
+    private void DisplayRecentFiles(ScanReport report, RecentFiles result)
+    {
+        _recent = result;
+        var label = result.EndUtc.ToLocalTime().Date == DateTime.Today
+            ? "近 7 天新增" : $"{result.EndUtc.ToLocalTime():MM/dd} 截止 · 7 天新增";
+        if (result.Partial) label += "（部分）";
+        _recentButton.Content = result.FileCount > 0
+            ? $"{label}   {FormatBytes(result.TotalBytes)}  ›"
+            : $"{label} · {(result.UnavailableFiles > 0 ? "待核对" : "未发现")}";
+        _recentButton.ToolTip = RecentDescription(report, result);
+        _recentButton.IsEnabled = true;
+        if (_historyPreview is not null) return;
+        if (result.FileCount > 0) ShowRecentColumn(result);
+        else _recentColumn.Visibility = Visibility.Collapsed;
+        if (result.CheckedUtc.HasValue) _table.Items.Refresh();
+    }
+
     private async Task UpdateRecentFiles(ScanReport report)
     {
         _recentCancellation?.Cancel();
@@ -57,16 +74,7 @@ public sealed partial class ScanWindow
             var token = cancellation.Token;
             var result = await Task.Run(() => RecentFiles.Calculate(report, token), token);
             if (token.IsCancellationRequested || !ReferenceEquals(report, _report)) return;
-            _recent = result;
-            var label = result.EndUtc.ToLocalTime().Date == DateTime.Today
-                ? "近 7 天新增" : $"{result.EndUtc.ToLocalTime():MM/dd} 截止 · 7 天新增";
-            if (result.Partial) label += "（部分）";
-            _recentButton.Content = result.FileCount > 0
-                ? $"{label}   {FormatBytes(result.TotalBytes)}  ›"
-                : $"{label} · 未发现";
-            _recentButton.ToolTip = RecentDescription(report, result);
-            _recentButton.IsEnabled = true;
-            if (result.FileCount > 0 && _historyPreview is null) ShowRecentColumn(result);
+            DisplayRecentFiles(report, result);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
@@ -89,7 +97,10 @@ public sealed partial class ScanWindow
         var threshold = report.MinimumFileBytes > 0 ? $" · 仅计入 > {FormatBytes(report.MinimumFileBytes)}" : "";
         var partial = recent.Partial ? " · 数据不完整" : "";
         if (recent.MissingDates > 0) partial += $" · {recent.MissingDates:N0} 项缺少创建时间";
-        return $"{range} · 按文件创建时间统计逻辑大小{threshold}{partial}";
+        var check = recent.CheckedUtc is DateTime time
+            ? $"\n{time.ToLocalTime():MM/dd HH:mm} 已核对原清单 · 找不到 {recent.MissingFiles:N0} 项 · 不再符合条件 {recent.OutsideCriteria:N0} 项 · 无法核实 {recent.UnavailableFiles:N0} 项"
+            : "";
+        return $"{range} · 按文件创建时间统计逻辑大小{threshold}{partial}{check}";
     }
 
     private void ShowRecentFiles()
@@ -107,16 +118,31 @@ public sealed partial class ScanWindow
         window.Content = layout;
         var heading = new StackPanel();
         SetTop(heading);
-        heading.Children.Add(new TextBlock
+        var titleRow = new DockPanel();
+        var refresh = MakeButton("刷新清单");
+        refresh.ToolTip = "核对原清单中的文件，更新大小并剔除已删除项。要发现扫描后新建的文件，请重新扫描。";
+        DockPanel.SetDock(refresh, Dock.Right);
+        titleRow.Children.Add(refresh);
+        var total = new TextBlock
         {
-            Text = $"新增 {FormatBytes(recent.TotalBytes)}   ·   {recent.FileCount:N0} 个文件",
-            FontSize = 19, FontWeight = FontWeights.SemiBold, Foreground = _recentButton.Foreground
-        });
-        heading.Children.Add(new TextBlock
+            FontSize = 19, FontWeight = FontWeights.SemiBold, Foreground = _recentButton.Foreground,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        titleRow.Children.Add(total);
+        heading.Children.Add(titleRow);
+        var description = new TextBlock
         {
-            Text = RecentDescription(report, recent), TextWrapping = TextWrapping.Wrap,
+            TextWrapping = TextWrapping.Wrap,
             Foreground = Brushes.SlateGray, Margin = new Thickness(0, 5, 0, 12)
-        });
+        };
+        heading.Children.Add(description);
+        void UpdateHeading()
+        {
+            var caption = recent.CheckedUtc.HasValue ? "已核实" : "新增";
+            total.Text = $"{caption} {FormatBytes(recent.TotalBytes)}   ·   {recent.FileCount:N0} 个文件";
+            description.Text = RecentDescription(report, recent);
+        }
+        UpdateHeading();
         var toolbar = new StackPanel { Orientation = Orientation.Horizontal };
         SetTop(toolbar);
         var folders = MakeButton("按所在目录");
@@ -152,8 +178,10 @@ public sealed partial class ScanWindow
         ScanNode? selection = null;
         using var lifetime = new CancellationTokenSource();
         window.Closed += (_, _) => lifetime.Cancel();
-        void ShowList(bool byFolder, IReadOnlyList<ScanNode>? direct = null)
+        ScanNode? openFolder = null;
+        void ShowList(bool byFolder, ScanNode? parent = null, IReadOnlyList<ScanNode>? direct = null)
         {
+            openFolder = parent;
             grid.ItemsSource = null;
             grid.Columns.Clear();
             folders.IsEnabled = !byFolder;
@@ -181,11 +209,58 @@ public sealed partial class ScanWindow
                     Created = f.CreatedUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
                 }).ToList();
             }
-            hint.Text = recent.FileCount == 0 ? "本次已读取范围内没有符合条件的新建文件。"
+            hint.Text = recent.FileCount == 0 ? "已核实范围内没有符合条件的新建文件。"
                 : (byFolder ? "每个文件仅计入直属目录。主列表的 7 天新增包含子目录。" : "按新建文件的逻辑大小排列。")
                   + $" 显示最大的 {grid.Items.Count:N0} 项。";
+            if (parent is not null)
+                hint.Text = $"{parent.Path} · 直属新增文件，显示最大的 {grid.Items.Count:N0} 项";
         }
         grid.SelectedValuePath = "Node";
+        CancellationTokenSource? refreshing = null;
+        refresh.Click += async (_, _) =>
+        {
+            if (refreshing is not null)
+            {
+                refreshing.Cancel();
+                refresh.IsEnabled = false;
+                return;
+            }
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            refreshing = request;
+            refresh.Content = "取消刷新";
+            var byFolder = !folders.IsEnabled;
+            var parent = openFolder;
+            var children = parent is null ? null : _children.GetValueOrDefault(parent.Id);
+            toolbar.IsEnabled = grid.IsEnabled = false;
+            hint.Text = "正在核对原清单的文件大小和创建时间…";
+            try
+            {
+                var (updated, direct) = await Task.Run(() =>
+                {
+                    var result = RecentFiles.Refresh(report, request.Token);
+                    var filesInFolder = parent is null ? null : result.FolderFiles(report, parent.Id, children ?? [], request.Token);
+                    return (result, filesInFolder);
+                }, request.Token);
+                request.Token.ThrowIfCancellationRequested();
+                if (!ReferenceEquals(report, _report)) return;
+                recent = updated;
+                DisplayRecentFiles(report, updated);
+                UpdateHeading();
+                if (direct is { Count: 0 }) ShowList(true);
+                else ShowList(byFolder, parent, direct);
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested)
+            { hint.Text = "已取消刷新，保留原清单。"; }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
+                or ArgumentException or JsonException or OverflowException or System.Security.SecurityException or NotSupportedException)
+            { hint.Text = "刷新失败，保留原清单：" + ex.Message; }
+            finally
+            {
+                refreshing = null;
+                refresh.Content = "刷新清单";
+                refresh.IsEnabled = toolbar.IsEnabled = grid.IsEnabled = true;
+            }
+        };
         grid.SelectionChanged += (_, _) =>
         {
             locate.IsEnabled = grid.SelectedValue is ScanNode;
@@ -195,23 +270,19 @@ public sealed partial class ScanWindow
         {
             if (grid.SelectedValue is not ScanNode { IsDirectory: true } parent) return;
             var token = lifetime.Token;
-            toolbar.IsEnabled = grid.IsEnabled = false;
+            refresh.IsEnabled = toolbar.IsEnabled = grid.IsEnabled = false;
             hint.Text = "正在读取目录内的新建文件…";
             try
             {
                 var children = _children.GetValueOrDefault(parent.Id);
-                var direct = await Task.Run(() => report.RetainsFileNodes
-                    ? ReportQuery.SelectTop(children ?? [], ReportScope.Files, ReportOrder.Largest, RecentFiles.Limit, recent.Includes, token)
-                    : FileDetailStore.ReadLargest(report.FileDetailsPath!, parent.Id, RecentFiles.Limit, token,
-                        report.FileDetailsStoreId, recent.Includes).Files, token);
+                var direct = await Task.Run(() => recent.FolderFiles(report, parent.Id, children ?? [], token), token);
                 if (token.IsCancellationRequested) return;
-                ShowList(false, direct);
-                hint.Text = $"{parent.Path} · 直属新增文件，显示最大的 {direct.Count:N0} 项";
+                ShowList(false, parent, direct);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException)
             { hint.Text = "新增明细读取失败：" + ex.Message; }
-            finally { toolbar.IsEnabled = grid.IsEnabled = true; }
+            finally { refresh.IsEnabled = toolbar.IsEnabled = grid.IsEnabled = true; }
         };
         void OpenSelection()
         {
