@@ -142,7 +142,7 @@ public sealed partial class ScanWindow : Window
 
     public ScanWindow(string? initialPath, string? snapshotPath = null)
     {
-        Title = "Flash-X v2026.12.24.2 · 磁盘空间分析";
+        Title = "Flash-X v2026.12.26.5 · 磁盘空间分析";
         var area = SystemParameters.WorkArea;
         MinWidth = Math.Min(800, area.Width * 0.96);
         MinHeight = Math.Min(530, area.Height * 0.96);
@@ -546,6 +546,7 @@ public sealed partial class ScanWindow : Window
             || minimumMiB < 0 || minimumMiB > long.MaxValue / 1048576)
         { _status.Text = "请输入快速估算门槛的非负整数 MiB；默认 1。"; return; }
         if (ResponsivenessWatchdog.FailureReason is string protectionFailure) { ReportProtectionFailure(protectionFailure); return; }
+        var elapsed = Stopwatch.StartNew();
         var interruptedRecent = _recentCancellation is not null ? _report : null;
         _recentCancellation?.Cancel();
         CancelFolderBrowse();
@@ -558,12 +559,17 @@ public sealed partial class ScanWindow : Window
         _status.Text = "正在读取目录和文件元数据";
         SetProgress(true);
         var scanCancellation = _cancellation;
+        var previousTree = _tree.Items.Cast<object>().ToArray();
+        var previousSelection = _tree.SelectedItem as TreeViewItem;
         using var livePreview = new LiveScanPreview(_tree);
         using var progress = new ThrottledScanProgress(p =>
         {
             if (_cancellation != scanCancellation || scanCancellation.IsCancellationRequested) return;
             var excluded = minimumMiB > 0 ? $" · 跳过小文件 {p.ExcludedFiles:N0} 个" : "";
-            _status.Text = $"本盘已遍历 {p.Entries:N0} 项 · 计入 {p.IncludedFiles:N0} 个文件{excluded} · {p.Path}";
+            var scope = p.AcrossDrives ? "整机" : "本盘";
+            if (p.DriveStrategy is not null)
+                _summary.Text = $"扫描中 · {scanMode} · {p.DriveStrategy}" + (_report is null ? "" : " · 右侧暂保留上次结果");
+            _status.Text = $"{elapsed.Elapsed.TotalSeconds:N0} 秒 · {scope}已遍历 {p.Entries:N0} 项 · 计入 {p.IncludedFiles:N0} 个文件{excluded} · {p.Path}";
             _status.ToolTip = p.Path + "\n点击查看已完成扫描的问题明细";
         });
         try
@@ -601,17 +607,20 @@ public sealed partial class ScanWindow : Window
             var token = _cancellation.Token;
             var retainFileNodes = diskPath is null && _retainFileNodes;
             var measureAllocatedSpace = _measureAllocatedSpace;
-            var memoryBudgetBytes = (long)_memoryBudgetGiB * 1024 * 1024 * 1024;
-            var (report, index, detailStatus) = await Task.Run(() =>
+            var memoryBudgetBytes = CurrentMemoryLimit();
+            // Reserve one quarter for directory indexing and displaying the finished scan.
+            var traversalBudget = memoryBudgetBytes - memoryBudgetBytes / 4;
+            var (report, index, detailStatus, complete, diagnostics, readTime) = await Task.Run(async () =>
             {
                 using var detailStore = diskPath is null ? null : new FileDetailStore(diskPath);
                 var report = wholeComputer
-                    ? ComputerScanner.Scan(token, progress, maximumManagedBytes: memoryBudgetBytes, retainFileNodes: retainFileNodes,
+                    ? ComputerScanner.Scan(token, progress, maximumManagedBytes: traversalBudget, retainFileNodes: retainFileNodes,
                         measureAllocatedSpace: measureAllocatedSpace, fileDetails: detailStore, minimumFileBytes: minimumMiB * 1048576,
                         excludedCacheDirectory: diskPath is null ? null : Path.GetDirectoryName(diskPath), preview: livePreview.Publish)
-                    : new DirectoryScanner().Scan(path, token, progress, maximumManagedBytes: memoryBudgetBytes,
+                    : new DirectoryScanner().Scan(path, token, progress, maximumManagedBytes: traversalBudget,
                         retainFileNodes: retainFileNodes, measureAllocatedSpace: measureAllocatedSpace, fileDetails: detailStore,
                         minimumFileBytes: minimumMiB * 1048576, preview: livePreview.Publish);
+                var readTime = elapsed.Elapsed;
                 Dispatcher.Invoke(() =>
                 {
                     progress.Dispose();
@@ -621,10 +630,10 @@ public sealed partial class ScanWindow : Window
                         _status.ToolTip = _status.Text;
                     }
                 });
-                detailStore?.Finish(writeIndex: !token.IsCancellationRequested);
+                var memoryLimited = report.Root.IncompleteReasons.HasFlag(ScanIncompleteReason.MemoryLimit);
+                detailStore?.Finish(writeIndex: !token.IsCancellationRequested && !memoryLimited);
                 if (detailStore?.IndexWriteError is string indexError)
                     report.AddIssue(new ScanIssue(diskPath!, "file-detail-index", "目录索引保存失败，文件明细将顺序读取：" + indexError));
-                var index = DirectoryIndex.Create(report, sortChildren: !report.Cancelled, sortCancellationToken: token);
                 var detailStatus = "";
                 if (report.FileDetailsPath is string detailPath)
                 {
@@ -636,18 +645,27 @@ public sealed partial class ScanWindow : Window
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
                     { detailStatus = " · 文件明细不可用：" + ex.Message; }
                 }
-                if (report.Cancelled || token.IsCancellationRequested)
+                // The index reads only the completed node list. Even a cancelled scan needs this
+                // index to browse its partial results, so cancellation can stop only the sort.
+                var buildIndex = Task.Run(() => DirectoryIndex.Create(report,
+                    sortChildren: !report.Cancelled && !memoryLimited, sortCancellationToken: token,
+                    maximumManagedBytes: memoryBudgetBytes));
+                string? snapshot = null;
+                if (report.Cancelled || token.IsCancellationRequested || memoryLimited)
                     detailStatus += " · 已跳过自动保存，可手动导出当前结果";
                 else try
                 {
-                    ScanHistory.Save(report, index, cancellationToken: token);
+                    snapshot = ScanHistory.SaveSnapshot(report, cancellationToken: token);
                     detailStatus += " · 已自动保存（保留最近三次）";
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 { detailStatus += " · 自动保存已停止，可手动导出当前结果"; }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
                 { detailStatus += " · 自动保存未完成：" + ex.Message; }
-                return (report, index, detailStatus);
+                var index = await buildIndex;
+                if (snapshot is not null && !token.IsCancellationRequested)
+                    ScanHistoryOverview.TryWrite(snapshot, null, report, index);
+                return (report, index, detailStatus, report.Complete, ScanDiagnostics.Summarize(report), readTime);
             });
             _chartCancellation?.Cancel(); ++_chartRequest; _chartSummaries.Clear(); CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false; _report = report; SetHistoryRecord(report.RootPath, report.FinishedUtc); if (_resultFilterButton is not null) _resultFilterButton.IsEnabled = true; _allocatedColumn.Visibility = report.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed; _children = index.Children;
             if (report.RootPath == ComputerScanner.SelectionName && _children.TryGetValue(0, out var drivesInOrder))
@@ -657,21 +675,37 @@ public sealed partial class ScanWindow : Window
             _ = UpdateRecentFiles(report);
             livePreview.Dispose();
             _tree.Items.Clear(); var root = TreeNode(_report.Root); _tree.Items.Add(root); root.IsExpanded = true; root.IsSelected = true;
-            _summary.Text = (_report.Complete ? "" : "部分结果 · ") + (minimumMiB == 0 ? "完整统计（包含全部文件）" : $"快速估算（仅累计 > {minimumMiB} MiB 文件）") + $" · {DisplayNodeSize(_report.Root, _report.MinimumFileBytes)}  ·  {_report.Root.TotalFiles:N0} 个文件  ·  {_report.Root.TotalDirectories:N0} 个子目录";
+            _summary.Text = (complete ? "" : "部分结果 · ") + (minimumMiB == 0 ? "完整统计（包含全部文件）" : $"快速估算（仅累计 > {minimumMiB} MiB 文件）") + $" · {DisplayNodeSize(_report.Root, _report.MinimumFileBytes)}  ·  {_report.Root.TotalFiles:N0} 个文件  ·  {_report.Root.TotalDirectories:N0} 个子目录";
             if (_report.EstimateExcludedFiles > 0) _summary.Text += $" · 排除小文件 {_report.EstimateExcludedFiles:N0} 个";
-            _status.Text = $"{(_report.Cancelled ? "已取消，结果不完整" : _report.Complete ? "扫描完成" : "扫描完成，部分项未读取")}" +
-                $" · 问题 {_report.Issues.Count + _report.SuppressedIssueCount} · 跳过链接 {_report.Nodes.Count(n => n.LinkSkipped) + _report.UnlistedSkippedLinks} · {(_report.FinishedUtc - _report.StartedUtc).TotalSeconds:F2} 秒";
+            elapsed.Stop();
+            _status.Text = $"{(_report.Cancelled ? "已取消，结果不完整" : complete ? "扫描完成" : "扫描完成，部分项未读取")}" +
+                $" · 总计 {elapsed.Elapsed.TotalSeconds:F2} 秒（读取 {readTime.TotalSeconds:F2} 秒，整理 {(elapsed.Elapsed - readTime).TotalSeconds:F2} 秒）" +
+                $" · 问题 {_report.Issues.Count + _report.SuppressedIssueCount}";
             if (_report.MeasuresAllocatedSpace) _summary.Text += " · 占用 " + (_report.Root.TotalAllocatedBytes is long allocatedBytes ? FormatBytes(allocatedBytes) : "未知（部分未读取）");
             var limitIssue = _report.Issues.FirstOrDefault(i => i.Operation is "node-limit" or "memory-limit");
             if (limitIssue is not null) _status.Text = (limitIssue.Operation == "node-limit" ? "达到节点数量上限，扫描提前停止。请启用扫描菜单中的文件明细落盘后重新扫描。" : "达到内存保护上限，扫描提前停止；目录数据仍占用内存，当前仅为部分结果。") + " · " + limitIssue.Message;
             // Full issue paths belong in the tooltip and issue dialog, not a clipped second status line.
-            _status.Text += " · " + ScanDiagnostics.Summarize(_report) + detailStatus;
+            if (report.DriveStrategy is not null) _status.Text += " · " + report.DriveStrategy;
+            _status.Text += " · " + diagnostics + detailStatus;
             if (index.SortingCancelled) _status.Text += " · 已停止后续目录排序，扫描统计保留";
             _status.ToolTip = _status.Text + "\n点击查看问题明细。" + (_report.Issues.Count > 0 ? "\n" + _report.Issues[0].Path + ": " + _report.Issues[0].Message : "");
             _export.IsEnabled = true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
         {
+            livePreview.Dispose();
+            _restoringHistoryView = true;
+            try
+            {
+                _tree.Items.Clear();
+                foreach (var item in previousTree) _tree.Items.Add(item);
+                if (previousSelection is not null)
+                {
+                    previousSelection.IsSelected = false;
+                    previousSelection.IsSelected = true;
+                }
+            }
+            finally { _restoringHistoryView = false; }
             _summary.Text = _report is null ? "扫描未完成" : "本次扫描未完成 · 下方仍为上次结果";
             _status.Text = ex.Message + (_report is null ? "" : " · 上次结果目录：" + _report.RootPath);
         }
@@ -689,6 +723,8 @@ public sealed partial class ScanWindow : Window
             BeginFolderFiles(0);
         }
     }
+    private long CurrentMemoryLimit() => ScanResources.ManagedLimit((long)_memoryBudgetGiB << 30);
+
     private static TextBlock FolderHeader(TreeViewItem item, string text)
     {
         var header = new TextBlock { Text = text };
@@ -918,7 +954,7 @@ public sealed partial class ScanWindow : Window
         allocated.Click += (_, _) => { if (_busy) { allocated.IsChecked = _measureAllocatedSpace; return; } _measureAllocatedSpace = allocated.IsChecked; };
         scan.Items.Add(allocated);
         scan.Items.Add(_diskMode);
-        var memoryBudget = new MenuItem { Header = "内存预算（下次扫描或加载）" };
+        var memoryBudget = new MenuItem { Header = "内存上限（按可用内存自动下调）" };
         foreach (var gib in new[] { 2, 4, 8, 16 })
         {
             var choice = new MenuItem { Header = $"{gib} GiB", IsCheckable = true, Tag = gib };
@@ -1353,7 +1389,7 @@ public sealed partial class ScanWindow : Window
         _busy = true; _scan.IsEnabled = _export.IsEnabled = false;
         _cancellation = new CancellationTokenSource(); _cancel.IsEnabled = true;
         var token = _cancellation.Token;
-        var memoryBudgetBytes = (long)_memoryBudgetGiB * 1024 * 1024 * 1024;
+        var memoryBudgetBytes = CurrentMemoryLimit();
         SetProgress(true);
         try
         {
@@ -1419,7 +1455,7 @@ public sealed partial class ScanWindow : Window
                 var writeOverview = (overview is null || overview.RootPath == ComputerScanner.SelectionName && overview.FolderPages is null)
                     && (automatic || ScanHistory.IsStoredSnapshot(snapshotFile));
 
-                var report = ReportReader.Read(snapshotFile, maximumNodes: (int)Math.Min(10000000L, memoryBudgetBytes / 1024), cancellationToken: token, maximumManagedBytes: memoryBudgetBytes, maximumSnapshotBytes: memoryBudgetBytes / 2);
+                var report = ReportReader.Read(snapshotFile, maximumNodes: (int)Math.Clamp(memoryBudgetBytes / 1024, 1, 10000000L), cancellationToken: token, maximumManagedBytes: memoryBudgetBytes, maximumSnapshotBytes: memoryBudgetBytes / 2);
                 var index = DirectoryIndex.Create(report, cancellationToken: token, sortChildren: !report.Cancelled, maximumManagedBytes: memoryBudgetBytes);
                 token.ThrowIfCancellationRequested();
                 var detailStatus = "";
@@ -1623,11 +1659,32 @@ public sealed partial class ScanWindow : Window
         // The single scan worker admits each preview once and reserves its completion update.
         private readonly HashSet<string> _waiting = new(StringComparer.Ordinal);
         private int _remaining = 3000;
-        private readonly Dictionary<string, TreeViewItem> _items = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, PreviewFolder> _items = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HierarchicalDataTemplate _template = new(typeof(PreviewFolder))
+        {
+            ItemsSource = new Binding(nameof(PreviewFolder.Children))
+        };
+        private sealed class PreviewFolder(string path) : System.ComponentModel.INotifyPropertyChanged
+        {
+            public string Path { get; } = path;
+            public System.Collections.ObjectModel.ObservableCollection<PreviewFolder> Children { get; } = [];
+            public string Label { get; private set; } = "";
+            public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
+            public void SetLabel(string label)
+            {
+                Label = label;
+                PropertyChanged?.Invoke(this, new(nameof(Label)));
+            }
+        }
         private readonly System.Windows.Threading.DispatcherTimer _timer;
         private readonly TreeViewItem _root = new() { Header = "扫描中 · 实时目录（数字为已读直属文件，最多预览3000项；结束后显示完整结果）", IsExpanded = true };
         public LiveScanPreview(TreeView tree)
         {
+            // Materialize controls only for visible folders. Collapsed branches keep lightweight data.
+            var text = new FrameworkElementFactory(typeof(TextBlock));
+            text.SetBinding(TextBlock.TextProperty, new Binding(nameof(PreviewFolder.Label)));
+            text.SetBinding(ToolTipProperty, new Binding(nameof(PreviewFolder.Path)));
+            _template.VisualTree = text;
             tree.Items.Clear(); tree.Items.Add(_root);
             _timer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Background)
                 { Interval = TimeSpan.FromMilliseconds(250) };
@@ -1638,6 +1695,7 @@ public sealed partial class ScanWindow : Window
         {
             if (value.ParentPath is not null)
             {
+                if (_remaining == 0 && _waiting.Count == 0) return;
                 if (value.Enumerated && _waiting.Remove(value.Path))
                 {
                     _pending.Enqueue(value);
@@ -1655,17 +1713,20 @@ public sealed partial class ScanWindow : Window
             {
                 if (!_items.TryGetValue(entry.Path, out var item))
                 {
-                    item = new TreeViewItem(); _items.Add(entry.Path, item);
-                    if (entry.ParentPath is not null && _items.TryGetValue(entry.ParentPath, out var parent)) parent.Items.Add(item);
-                    else { _root.Items.Add(item); item.IsExpanded = true; }
+                    item = new PreviewFolder(entry.Path);
+                    _items.Add(entry.Path, item);
+                    if (entry.ParentPath is not null && _items.TryGetValue(entry.ParentPath, out var parent))
+                        parent.Children.Add(item);
+                    else
+                        _root.Items.Add(new TreeViewItem { Header = item, HeaderTemplate = _template,
+                            ItemsSource = item.Children, ItemTemplate = _template, IsExpanded = true });
                 }
-                item.Header = (string.IsNullOrEmpty(entry.Name) ? entry.Path : entry.Name)
+                item.SetLabel((string.IsNullOrEmpty(entry.Name) ? entry.Path : entry.Name)
                     + (entry.Enumerated
                         ? entry.Incomplete
                             ? entry.DirectBytes == 0 ? " · 部分未读，直属大小未知" : " · 部分未读，直属至少 " + FormatBytes(entry.DirectBytes)
                             : " · 已读直属 " + FormatBytes(entry.DirectBytes)
-                        : " · 等待读取");
-                item.ToolTip = entry.Path;
+                        : " · 等待读取"));
             }
         }
         public void Dispose() => _timer.Stop();

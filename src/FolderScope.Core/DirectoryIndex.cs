@@ -12,8 +12,8 @@ public sealed class DirectoryIndex
         if (maximumManagedBytes is < 1) throw new ArgumentOutOfRangeException(nameof(maximumManagedBytes));
         void CheckBudget()
         {
-            if (maximumManagedBytes is long budget && GC.GetTotalMemory(false) > budget)
-                throw new InvalidDataException("目录索引构建超过托管内存预算，加载已停止。");
+            if (maximumManagedBytes is long budget && (GC.GetTotalMemory(false) > budget || ScanResources.UnderPressure()))
+                throw new InvalidDataException("可用内存不足或已达到内存预算，目录索引构建已停止。");
         }
         CheckBudget();
         var visited = 0;

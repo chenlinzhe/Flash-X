@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 namespace FolderScope.Core;
@@ -6,7 +7,9 @@ public sealed record StoredFilePage(IReadOnlyList<ScanNode> Files, bool HasMore)
 // Append-only scan storage. Caller owns the path; existing files are never overwritten.
 public sealed class FileDetailStore : IDisposable
 {
-    private readonly StreamWriter _writer;
+    private readonly FileStream _writer;
+    private readonly ArrayBufferWriter<byte> _line = new(1024);
+    private readonly Utf8JsonWriter _json;
     private bool _disposed;
     public string? IndexWriteError { get; private set; }
     private readonly string _path;
@@ -20,10 +23,20 @@ public sealed class FileDetailStore : IDisposable
     {
         _path = path;
         if (File.Exists(path + ".index.json")) throw new IOException("Detail index already exists.");
-        _writer = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false)) { NewLine = "\n" };
-        var header = JsonSerializer.Serialize(new { DetailSchema = "folderscope.details.v1", StoreId });
-        _writer.WriteLine(header);
-        _writtenBytes = Encoding.UTF8.GetByteCount(header) + 1;
+        _json = new Utf8JsonWriter(_line);
+        var header = JsonSerializer.SerializeToUtf8Bytes(new { DetailSchema = "folderscope.details.v1", StoreId });
+        _writer = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 65536);
+        try
+        {
+            _writer.Write(header);
+            _writer.WriteByte((byte)'\n');
+            _writtenBytes = header.Length + 1;
+        }
+        catch
+        {
+            _writer.Dispose();
+            throw;
+        }
     }
     public void Append(ScanNode file, int nodeIdOffset = 0)
     {
@@ -39,9 +52,13 @@ public sealed class FileDetailStore : IDisposable
             ModifiedUtc = file.ModifiedUtc, CreatedUtc = file.CreatedUtc, AccessedUtc = file.AccessedUtc, LinkSkipped = file.LinkSkipped,
             Incomplete = file.Incomplete, IncompleteReasons = file.IncompleteReasons
         };
-        var line = JsonSerializer.Serialize(stored);
-        var end = checked(_writtenBytes + Encoding.UTF8.GetByteCount(line) + 1);
-        _writer.WriteLine(line); // Publish index ranges only after the writer accepts the record.
+        _line.ResetWrittenCount();
+        _json.Reset(_line);
+        JsonSerializer.Serialize(_json, stored);
+        _json.Flush();
+        var end = checked(_writtenBytes + _line.WrittenCount + 1);
+        _writer.Write(_line.WrittenSpan);
+        _writer.WriteByte((byte)'\n'); // Index offsets cover the exact bytes on disk, including LF.
         if (!_ranges.TryGetValue(stored.ParentId!.Value, out var ranges)) _ranges.Add(stored.ParentId.Value, ranges = []);
         if (ranges.Count > 0 && ranges[^1].End == _writtenBytes) ranges[^1] = ranges[^1] with { End = end };
         else ranges.Add(new(_writtenBytes, end));
@@ -53,15 +70,21 @@ public sealed class FileDetailStore : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _json.Dispose();
         _writer.Dispose();
-        if (!writeIndex) return;
         try
         {
-        using var indexStream = new FileStream(_path + ".index.json", FileMode.CreateNew, FileAccess.Write);
-        var index = new DetailIndex(_writtenBytes, File.GetLastWriteTimeUtc(_path).Ticks, _ranges, 1);
-        JsonSerializer.Serialize(indexStream, index with { Digest = ComputeDigest(index, CancellationToken.None) });
+            if (!writeIndex) return;
+            using var indexStream = new FileStream(_path + ".index.json", FileMode.CreateNew, FileAccess.Write);
+            var index = new DetailIndex(_writtenBytes, File.GetLastWriteTimeUtc(_path).Ticks, _ranges, 1);
+            JsonSerializer.Serialize(indexStream, index with { Digest = ComputeDigest(index, CancellationToken.None) });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { IndexWriteError = ex.Message; }
+        finally
+        {
+            _ranges.Clear();
+            _ranges.TrimExcess();
+        }
     }
     // Accidental index corruption detection, not authentication or binding to a scan.
     private static string ComputeDigest(DetailIndex index, CancellationToken token)

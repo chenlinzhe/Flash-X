@@ -158,6 +158,163 @@ internal static class AuditChecks
                         "A file was lost or assigned to the wrong root");
                 }
             });
+            Check("drive planning groups physical devices on every scan and bounds parallelism", () =>
+            {
+                var drives = "DEFGHIJKLM".Select(letter => new DriveInfo($"{letter}:\\")).ToArray();
+                VolumeLayout.Plan Plan(int processors, params int?[] numbers) =>
+                    VolumeLayout.CreatePlan(drives.Take(numbers.Length).ToArray(), processors, d =>
+                        numbers[Array.IndexOf(drives, d)] is int id ? new VolumeLayout.Device(id, false) : null, default);
+                var single = Plan(16, 19, 19, 19);
+                Require(single.DiskCount == 1 && single.Readers.Length == 1 && single.Volumes.All(v => v.Queue == 0),
+                    "A partition was counted as a physical disk");
+                var mixed = Plan(16, 19, 4, null, 19, 37);
+                Require(mixed.DiskCount == 3 && mixed.Readers.Length == 3 && mixed.Readers.Sum() <= 6
+                    && mixed.Deferred.Single() == drives[2] && mixed.Volumes.Select(v => v.Queue).SequenceEqual(new[] { 0, 1, 0, 2 }),
+                    "Mixed storage layout lost a volume or forced all disks into one queue");
+                var low = Plan(2, 0, 1, 2, 3, 4);
+                Require(low.DiskCount == 5 && low.Readers.Length == 1 && low.Readers.Sum() <= 2,
+                    "Low-core host started too many workers");
+                var many = Plan(64, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
+                Require(many.DiskCount == 10 && many.Readers.Sum() <= 6 && many.Volumes.Length == 10
+                    && many.Volumes.All(v => v.Queue >= 0 && v.Queue < many.Readers.Length),
+                    "Reader budget omitted or oversubscribed a drive");
+                var unknown = Plan(8, null, null);
+                Require(unknown.Readers.Length == 0 && unknown.Deferred.Length == 2, "Unverified hardware used parallel queues");
+                var media = VolumeLayout.CreatePlan(drives[..3], 8, d => d == drives[0]
+                    ? new VolumeLayout.Device(0, true) : new VolumeLayout.Device(1, d == drives[1] ? null : false), default);
+                Require(media.Readers.SequenceEqual(new[] { 1, 2 }), "Seek penalties or missing media data ignored");
+                using var stop = new CancellationTokenSource();
+                int probes = 0;
+                try
+                {
+                    VolumeLayout.CreatePlan(drives, 8, _ => { ++probes; stop.Cancel(); return null; }, stop.Token);
+                    throw new Exception("Drive detection ignored cancellation");
+                }
+                catch (OperationCanceledException) when (probes == 1) { }
+            });
+            Check("scan budgets scale with memory pressure and CPU count", () =>
+            {
+                const long mib = 1L << 20;
+                var configured = 8192 * mib;
+                Require(ScanResources.ManagedLimit(configured, 4096 * mib, 3072 * mib, 100 * mib) == 1024 * mib,
+                    "4 GiB machine inherited the 8 GiB desktop ceiling");
+                Require(ScanResources.ManagedLimit(configured, 16384 * mib, 768 * mib, 100 * mib) == 228 * mib,
+                    "Current free memory did not constrain the budget");
+                Require(ScanResources.ManagedLimit(2048 * mib, 65536 * mib, 32768 * mib, 100 * mib) == 2048 * mib,
+                    "Explicit settings ceiling exceeded");
+                Require(ScanResources.ReaderLimit(2, configured) == 1 && ScanResources.ReaderLimit(8, configured) == 4
+                    && ScanResources.ReaderLimit(32, configured) == 6 && ScanResources.ReaderLimit(32, 768 * mib) == 1,
+                    "Reader budget did not reserve CPU or account for limited memory");
+                var volumes = new[] { new DriveInfo("D"), new DriveInfo("E"), new DriveInfo("F") };
+                var limited = VolumeLayout.CreatePlan(volumes, 32,
+                    d => new VolumeLayout.Device(d.Name[0], false), default, 768 * mib);
+                Require(limited.DiskCount == 3 && limited.Readers.SequenceEqual(new[] { 1 })
+                    && limited.Volumes.Length == 3, "Low-memory planning dropped a drive or used extra workers");
+            });
+            Check("low-memory stop covers multi-disk queues and seven-day processing", () =>
+            {
+                var root = Directory.CreateDirectory(Path.Combine(scratch, "memory-guard"));
+                var second = Directory.CreateDirectory(Path.Combine(scratch, "memory-guard-2"));
+                var plan = new VolumeLayout.Plan([(root, 0), (second, 1)], [1, 1], [], 2);
+                var report = new ScanReport { RootPath = ComputerScanner.SelectionName, RetainsFileNodes = false,
+                    StartedUtc = DateTime.UtcNow, MinimumFileBytes = 4 };
+                report.Nodes.Add(new ScanNode { Name = ComputerScanner.SelectionName, Path = "shell:MyComputerFolder", IsDirectory = true });
+                new DirectoryScanner().ScanVolumes(report, plan, default, null, 100, 1, null, null, null);
+                Require(!report.Complete && report.Nodes.Count == 3 && report.Issues.Single().Operation == "memory-limit"
+                    && report.Nodes.All(n => n.IncompleteReasons.HasFlag(ScanIncompleteReason.MemoryLimit)),
+                    "Low-memory drive appeared empty or complete");
+                try { RecentFiles.Calculate(new DirectoryScanner().Scan(fixture), maximumManagedBytes: 1); }
+                catch (InvalidDataException) { return; }
+                throw new Exception("Seven-day memory limit ignored");
+            });
+            Check("single and multi-disk queues finish every root even when the last disk finishes late", () =>
+            {
+                foreach (var count in new[] { 1, 3, 5 })
+                {
+                    var roots = Enumerable.Range(0, count).Select(i =>
+                        (Root: Directory.CreateDirectory(Path.Combine(scratch, $"layout-{count}-{i}")), Queue: i)).ToArray();
+                    var last = roots[^1].Root.CreateSubdirectory("nested").CreateSubdirectory("deeper");
+                    File.WriteAllBytes(Path.Combine(last.FullName, "last.bin"), new byte[11]);
+                    var report = new ScanReport { RootPath = ComputerScanner.SelectionName, RetainsFileNodes = false,
+                        StartedUtc = DateTime.UtcNow, MinimumFileBytes = 4 };
+                    report.Nodes.Add(new ScanNode { Name = ComputerScanner.SelectionName, Path = "shell:MyComputerFolder", IsDirectory = true });
+                    var plan = new VolumeLayout.Plan(roots, Enumerable.Repeat(1, count).ToArray(), [], count);
+                    new DirectoryScanner().ScanVolumes(report, plan, default, null, 100, long.MaxValue, null, null, null);
+                    Require(report.Complete && report.Root.TotalFiles == 1 && report.Root.TotalDirectories == count + 2
+                        && report.Root.TotalBytes == 11 && report.Nodes.Single(n => n.Path == last.FullName).TotalBytes == 11,
+                        "Last queue or nested directory skipped");
+                }
+            });
+            Check("independent disks overlap while partitions queue and stored files keep their parent", () =>
+            {
+                var roots = new[] { "one", "two", "three" }.Select((name, i) =>
+                    (Root: Directory.CreateDirectory(Path.Combine(scratch, "disk-" + name)), Queue: i == 1 ? 1 : 0)).ToArray();
+                for (int i = 0; i < roots.Length; i++)
+                {
+                    var sub = roots[i].Root.CreateSubdirectory("same-name");
+                    File.WriteAllBytes(Path.Combine(sub.FullName, "data.bin"), new byte[10 + i]);
+                    File.WriteAllBytes(Path.Combine(sub.FullName, "small.bin"), new byte[4]);
+                }
+
+                using var together = new CountdownEvent(2);
+                var firstFinished = false;
+                IEnumerable<FileSystemInfo> Enumerate(DirectoryInfo folder, EnumerationOptions options)
+                {
+                    if (folder.FullName == roots[0].Root.FullName || folder.FullName == roots[1].Root.FullName)
+                    {
+                        together.Signal();
+                        if (!together.Wait(TimeSpan.FromSeconds(5))) throw new InvalidOperationException("Independent drives serialized");
+                    }
+                    if (folder.FullName == roots[2].Root.FullName && !Volatile.Read(ref firstFinished))
+                        throw new InvalidOperationException("Partitions of a single disk overlapped");
+                    foreach (var item in folder.EnumerateFileSystemInfos("*", options)) yield return item;
+                    if (folder.FullName == Path.Combine(roots[0].Root.FullName, "same-name"))
+                        Volatile.Write(ref firstFinished, true);
+                }
+                var path = Path.Combine(scratch, "parallel-drives.jsonl");
+                using var store = new FileDetailStore(path);
+                var report = new ScanReport { RootPath = ComputerScanner.SelectionName, RetainsFileNodes = false,
+                    StartedUtc = DateTime.UtcNow, MinimumFileBytes = 4, FileDetailsPath = path, FileDetailsStoreId = store.StoreId };
+                report.Nodes.Add(new ScanNode { Name = ComputerScanner.SelectionName, Path = "shell:MyComputerFolder", IsDirectory = true });
+                var progress = new LatestScanProgress();
+                var plan = new VolumeLayout.Plan(roots, [2, 2], [], 2);
+                new DirectoryScanner(Enumerate).ScanVolumes(report, plan, default, progress, 100, long.MaxValue, store, null, null);
+                store.Finish(writeIndex: true);
+                Require(report.Complete && report.Root.TotalFiles == 3 && report.Root.TotalDirectories == 6
+                    && report.Root.TotalBytes == 33 && report.EstimateExcludedFiles == 3
+                    && progress.TakeLatest() is { AcrossDrives: true, IncludedFiles: 3, ExcludedFiles: 3 },
+                    "Cross-drive totals are incorrect");
+                var snapshot = Path.Combine(scratch, "parallel-drives.json");
+                ReportWriter.WriteHistorySnapshot(report, snapshot);
+                var restored = ReportReader.Read(snapshot);
+                for (var i = 0; i < roots.Length; i++)
+                {
+                    var drive = restored.Nodes.Single(n => n.Path == roots[i].Root.FullName);
+                    var child = restored.Nodes.Single(n => n.ParentId == drive.Id);
+                    var file = FileDetailStore.ReadPage(path, child.Id, expectedStoreId: restored.FileDetailsStoreId).Files.Single();
+                    Require(drive.ParentId == 0 && drive.TotalBytes == 10 + i && file.TotalBytes == drive.TotalBytes
+                        && file.Path == Path.Combine(child.Path, "data.bin"), "Disk detail parent mismatch");
+                }
+            });
+            Check("multi-disk cancellation marks both queued and in-flight directories", () =>
+            {
+                var roots = Enumerable.Range(0, 3).Select(i =>
+                    (Root: Directory.CreateDirectory(Path.Combine(scratch, "stop-" + i)), Queue: i % 2)).ToArray();
+                using var stop = new CancellationTokenSource();
+                var report = new ScanReport { RootPath = ComputerScanner.SelectionName, RetainsFileNodes = false,
+                    StartedUtc = DateTime.UtcNow, MinimumFileBytes = 4 };
+                report.Nodes.Add(new ScanNode { Name = ComputerScanner.SelectionName, Path = "shell:MyComputerFolder", IsDirectory = true });
+                IEnumerable<FileSystemInfo> Enumerate(DirectoryInfo folder, EnumerationOptions options)
+                {
+                    stop.Cancel();
+                    yield break;
+                }
+                var plan = new VolumeLayout.Plan(roots, [2, 2], [], 2);
+                new DirectoryScanner(Enumerate).ScanVolumes(report, plan, stop.Token, null, 100, long.MaxValue, null, null, null);
+                Require(report.Cancelled && !report.Complete && report.Nodes.Count == 4
+                    && report.Nodes.All(n => n.Incomplete && n.IncompleteReasons.HasFlag(ScanIncompleteReason.Cancelled)),
+                    "Queued or active directory appeared empty on cancellation");
+            });
             Check("detail index mid-sort cancellation reaches caller", () =>
             {
                 var method = typeof(FileDetailStore).GetMethod("SortWithCancellation", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.MakeGenericMethod(typeof(int));
@@ -633,6 +790,60 @@ internal static class AuditChecks
                         mode + ": directory assembled from smaller files missing at exact threshold");
                 }
             });
+            Check("quick scan preserves nested totals, detail ownership and cancellation across read-ahead batches", () =>
+            {
+                var root = Directory.CreateDirectory(Path.Combine(scratch, "parallel"));
+                for (var i = 0; i < 12; i++)
+                {
+                    var child = root.CreateSubdirectory($"part-{i}");
+                    var nested = child.CreateSubdirectory("nested");
+                    File.WriteAllBytes(Path.Combine(nested.FullName, "keep"), new byte[10 + i]);
+                    File.WriteAllBytes(Path.Combine(child.FullName, "small"), new byte[4]);
+                }
+                var wide = root.CreateSubdirectory("wide");
+                for (var i = 0; i < 265; i++)
+                    File.WriteAllBytes(Path.Combine(wide.FullName, i.ToString()), new byte[5]);
+                var serial = new DirectoryScanner().Scan(root.FullName, minimumFileBytes: 4);
+                var details = Path.Combine(scratch, "parallel.jsonl");
+                var progress = new LatestScanProgress();
+                var previews = new List<ScanPreview>();
+                ScanReport quick;
+                using (var store = new FileDetailStore(details))
+                    quick = new DirectoryScanner().Scan(root.FullName, retainFileNodes: false, fileDetails: store,
+                        progress: progress, minimumFileBytes: 4, preview: previews.Add);
+                Require(quick.Complete && quick.Root.TotalBytes == 1511 && quick.Root.TotalFiles == 277
+                    && quick.Root.TotalDirectories == 25 && quick.EstimateExcludedFiles == 12,
+                    "Read-ahead changed totals");
+                Require(progress.TakeLatest() is { Entries: 315, IncludedFiles: 277, ExcludedFiles: 12 },
+                    "Read-ahead lost progress");
+                Require(previews.Count(p => p.Enumerated) == 26 &&
+                    previews.Single(p => p.Path == wide.FullName && p.Enumerated).DirectBytes == 1325,
+                    "A chunk was incorrectly published as a completed directory");
+                var expected = serial.Nodes.Where(n => n.IsDirectory).ToDictionary(n => n.Path);
+                foreach (var folder in quick.Nodes)
+                {
+                    var original = expected[folder.Path];
+                    Require(folder.TotalBytes == original.TotalBytes && folder.TotalFiles == original.TotalFiles
+                        && folder.TotalDirectories == original.TotalDirectories, "Directory totals changed");
+                    var page = FileDetailStore.ReadPage(details, folder.Id, expectedStoreId: quick.FileDetailsStoreId);
+                    Require(page.Files.Count == folder.UnlistedFileCount &&
+                        page.Files.All(f => Path.GetDirectoryName(f.Path) == folder.Path), "File assigned to wrong parent");
+                }
+                using var stop = new CancellationTokenSource();
+                var cancelled = new DirectoryScanner().Scan(root.FullName, stop.Token, new CancelQueuedDrive(stop),
+                    minimumFileBytes: 4, retainFileNodes: false);
+                Require(cancelled.Cancelled && !cancelled.Complete &&
+                    cancelled.Nodes.Where(n => n.Path == wide.FullName).All(n => n.Incomplete),
+                    "Partial directory was marked complete after cancellation");
+                var limited = new DirectoryScanner().Scan(root.FullName, maximumNodes: 15, minimumFileBytes: 4,
+                    retainFileNodes: false);
+                Require(limited.Nodes.Count == 15 && limited.Root.IncompleteReasons.HasFlag(ScanIncompleteReason.NodeLimit)
+                    && limited.Nodes.Where(n => n.ParentId == 0 && n.TotalFiles == 0).All(n => n.Incomplete),
+                    "Scheduled directories appeared empty after reaching a limit");
+                var snapshot = Path.Combine(scratch, "read-ahead.json");
+                ReportWriter.WriteHistorySnapshot(quick, snapshot);
+                Require(ReportReader.Read(snapshot).Root.TotalBytes == serial.Root.TotalBytes, "Read-ahead snapshot mismatch");
+            });
             Check("quick estimate filters at the exact MiB boundary and keeps nested matches", () =>
             {
                 const long mib = 1L << 20;
@@ -703,6 +914,12 @@ internal static class AuditChecks
                 ReportWriter.Write(report, exported);
                 ReportWriter.WriteHistorySnapshot(report, compact);
                 var restored = ReportReader.Read(compact);
+                var previousFormat = JsonSerializer.SerializeToUtf8Bytes(report, new JsonSerializerOptions
+                {
+                    DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault
+                });
+                Require(previousFormat.AsSpan().SequenceEqual(File.ReadAllBytes(compact)),
+                    "History serialization changed the snapshot format");
                 Require(new FileInfo(compact).Length < new FileInfo(exported).Length,
                     "Compact history did not reduce serialized size");
                 Require(restored.Complete && !restored.RetainsFileNodes && restored.Root.TotalBytes == 12

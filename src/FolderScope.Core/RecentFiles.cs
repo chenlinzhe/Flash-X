@@ -54,11 +54,11 @@ public sealed class RecentFiles
             ReportOrder.Largest, Limit, null, token);
     }
 
-    public static RecentFiles Calculate(ScanReport report, CancellationToken token = default)
-        => Build(report, false, token);
+    public static RecentFiles Calculate(ScanReport report, CancellationToken token = default, long maximumManagedBytes = long.MaxValue)
+        => Build(report, false, token, maximumManagedBytes);
 
-    public static RecentFiles Refresh(ScanReport report, CancellationToken token = default)
-        => Build(report, true, token);
+    public static RecentFiles Refresh(ScanReport report, CancellationToken token = default, long maximumManagedBytes = long.MaxValue)
+        => Build(report, true, token, maximumManagedBytes);
 
     private ScanNode? CheckFile(ScanNode file, ScanReport report)
     {
@@ -115,9 +115,15 @@ public sealed class RecentFiles
         return null;
     }
 
-    private static RecentFiles Build(ScanReport report, bool refresh, CancellationToken token)
+    private static RecentFiles Build(ScanReport report, bool refresh, CancellationToken token, long maximumManagedBytes)
     {
+        void CheckMemory()
+        {
+            if (GC.GetTotalMemory(false) >= maximumManagedBytes || ScanResources.UnderPressure())
+                throw new InvalidDataException("可用内存不足，已停止统计近 7 天新增。");
+        }
         token.ThrowIfCancellationRequested();
+        CheckMemory();
         var result = new RecentFiles(report.FinishedUtc);
         var groups = new Dictionary<int, Group>();
         IEnumerable<ScanNode> files = report.Nodes;
@@ -136,6 +142,7 @@ public sealed class RecentFiles
                 token.ThrowIfCancellationRequested();
                 if (original.IsDirectory || original.Incomplete || original.LinkSkipped) continue;
                 seen++;
+                if ((seen & 2047) == 0) CheckMemory();
                 bytes = checked(bytes + original.TotalBytes);
                 if (original.CreatedUtc is null || original.CreatedUtc == default(DateTime)) result.MissingDates++;
                 if (!result.InWindow(original)) continue;
@@ -164,6 +171,7 @@ public sealed class RecentFiles
         }
 
         result.Largest = ReportQuery.SelectTop(Candidates(), ReportScope.Files, ReportOrder.Largest, Limit, Collect, token);
+        CheckMemory();
         if (seen != report.Root.TotalFiles || bytes != report.Root.TotalBytes)
             throw new InvalidDataException("明细数量或大小与快照不一致，请重新扫描。");
         if (refresh) result.CheckedUtc = DateTime.UtcNow;
@@ -172,11 +180,20 @@ public sealed class RecentFiles
             .ThenBy(g => g.Directory.Path, StringComparer.OrdinalIgnoreCase).Take(Limit).ToArray();
 
         // Only the browsing column includes descendants. The ranking groups each file once.
-        foreach (var (id, group) in groups) result._folderBytes[id] = group.Bytes;
+        foreach (var (id, group) in groups)
+        {
+            if ((result._folderBytes.Count & 2047) == 0)
+            {
+                token.ThrowIfCancellationRequested();
+                CheckMemory();
+            }
+            result._folderBytes[id] = group.Bytes;
+        }
         if (groups.Count == 0) return result;
         for (var i = report.Nodes.Count - 1; i > 0; i--)
         {
             token.ThrowIfCancellationRequested();
+            if ((i & 4095) == 0) CheckMemory();
             if (!report.Nodes[i].IsDirectory || !result._folderBytes.TryGetValue(i, out var value)) continue;
             var parent = report.Nodes[i].ParentId!.Value;
             result._folderBytes[parent] = checked(result._folderBytes.GetValueOrDefault(parent) + value);

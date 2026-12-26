@@ -1,4 +1,5 @@
 using System.IO.Enumeration;
+using System.Runtime.ExceptionServices;
 
 namespace FolderScope.Core;
 
@@ -55,10 +56,14 @@ public sealed record ScanProgress(int Entries, string Path)
 {
     public long IncludedFiles { get; init; }
     public long ExcludedFiles { get; init; }
+    public bool AcrossDrives { get; init; }
+    public string? DriveStrategy { get; init; }
 }
 public sealed record ScanPreview(string Path, string? ParentPath, string Name, long DirectBytes, bool Enumerated, bool Incomplete = false);
 public sealed class ScanReport
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? DriveStrategy { get; internal set; }
     public string Schema { get; } = "folderscope.scan.v1";
     public required string RootPath { get; init; }
     public DateTime StartedUtc { get; init; }
@@ -133,27 +138,93 @@ public sealed class DirectoryScanner
         var rootBlocked = rootNode.LinkSkipped || rootNode.Incomplete;
         preview?.Invoke(new ScanPreview(fullPath, null, rootNode.Name.Length == 0 ? fullPath : rootNode.Name, 0,
             Enumerated: rootBlocked, Incomplete: rootBlocked));
-        var pending = new Stack<(DirectoryInfo Folder, int Id)>();
-        if (!rootNode.LinkSkipped && !rootNode.Incomplete) pending.Push((root, 0));
+        var readers = 1;
+        if (!rootBlocked && !cancellationToken.IsCancellationRequested && minimumFileBytes > 0
+            && OperatingSystem.IsWindows() && _enumerate is null && !measureAllocatedSpace && !retainFileNodes
+            && !fullPath.StartsWith(@"\\", StringComparison.Ordinal) && Environment.ProcessorCount > 1)
+        {
+            var device = VolumeLayout.Identify(new DriveInfo(root.Root.FullName));
+            readers = Math.Min(ScanResources.ReaderLimit(Environment.ProcessorCount, maximumManagedBytes),
+                device?.ReaderLimit ?? 1);
+        }
+        var queue = new DirectoryQueue(readers);
+        if (!rootBlocked) queue.Pending.Push((root, 0));
+        return Traverse(report, [queue], cancellationToken, progress, nodeLimit, maximumManagedBytes,
+            fileDetails, excludedFullPath, fileDetailNodeIdOffset, preview);
+    }
+
+    internal ScanReport ScanVolumes(ScanReport report, VolumeLayout.Plan plan,
+        CancellationToken cancellationToken, IProgress<ScanProgress>? progress, int nodeLimit, long maximumManagedBytes,
+        FileDetailStore? fileDetails, string? excludedDirectory, Action<ScanPreview>? preview)
+    {
+        if (report.Nodes.Count != 1 || report.RetainsFileNodes || report.MeasuresAllocatedSpace ||
+            report.MinimumFileBytes <= 0 || nodeLimit <= plan.Volumes.Length || plan.Readers.Length == 0
+            || plan.Readers.Any(count => count < 1))
+            throw new ArgumentException("Volume scan requires a fresh compact quick-scan report with room for all roots.");
+        if (maximumManagedBytes < 1) throw new ArgumentOutOfRangeException(nameof(maximumManagedBytes));
+        var queues = plan.Readers.Select(count => new DirectoryQueue(count)).ToArray();
+        var excluded = excludedDirectory is null ? null : Path.GetFullPath(excludedDirectory);
+        foreach (var (root, queue) in plan.Volumes)
+        {
+            if (cancellationToken.IsCancellationRequested) break;
+            if (fileDetails is not null && ScanCacheLocation.IsWithin(root.FullName, fileDetails.FilePath)
+                && (excluded is null || !ScanCacheLocation.IsWithin(excluded, fileDetails.FilePath)))
+                throw new ArgumentException("File-detail output must be outside the scanned directories.", nameof(fileDetails));
+            var node = NewNode(root, 0, report);
+            report.Nodes.Add(node);
+            var blocked = node.LinkSkipped || node.Incomplete;
+            preview?.Invoke(new ScanPreview(node.Path, null, node.Name, 0, blocked, blocked));
+            if (!blocked) queues[queue].Roots.Enqueue((root, node.Id));
+        }
+        return Traverse(report, queues, cancellationToken, progress, nodeLimit, maximumManagedBytes,
+            fileDetails, excluded, 0, preview);
+    }
+
+    private ScanReport Traverse(ScanReport report, DirectoryQueue[] queues, CancellationToken cancellationToken,
+        IProgress<ScanProgress>? progress, int nodeLimit, long maximumManagedBytes, FileDetailStore? fileDetails,
+        string? excludedFullPath, int fileDetailNodeIdOffset, Action<ScanPreview>? preview)
+    {
+        var fullPath = report.RootPath;
+        var minimumFileBytes = report.MinimumFileBytes;
+        var retainFileNodes = report.RetainsFileNodes;
+        var measureAllocatedSpace = report.MeasuresAllocatedSpace;
+        var multiple = report.RootPath == ComputerScanner.SelectionName;
+        var pending = queues[0].Pending;
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = false, IgnoreInaccessible = false,
             AttributesToSkip = 0, ReturnSpecialDirectories = false
         };
         int? currentDirectoryId = null;
+        DirectoryReadAhead? reader = null;
         void MarkUnfinished(ScanIncompleteReason reason)
         {
             MarkIncomplete(report.Root, reason);
             if (currentDirectoryId.HasValue) MarkIncomplete(report.Nodes[currentDirectoryId.Value], reason);
-            foreach (var (_, id) in pending) MarkIncomplete(report.Nodes[id], reason);
+            foreach (var queue in queues)
+            {
+                foreach (var (_, id) in queue.Pending) MarkIncomplete(report.Nodes[id], reason);
+                foreach (var (_, id) in queue.Roots) MarkIncomplete(report.Nodes[id], reason);
+                foreach (var id in queue.Active) MarkIncomplete(report.Nodes[id], reason);
+            }
         }
-        var visitedEntries = 1;
+        var visitedEntries = multiple ? report.Nodes.Count - 1 : 1;
         var lastProgressTick = Environment.TickCount64;
+        var lastPressureCheck = lastProgressTick;
         long includedFiles = 0;
         bool VisitEntry()
         {
             cancellationToken.ThrowIfCancellationRequested();
             visitedEntries++;
+            if ((visitedEntries & 255) == 0)
+            {
+                if (GC.GetTotalMemory(false) >= maximumManagedBytes) throw new ScanMemoryLimitException();
+                if (Environment.TickCount64 - lastPressureCheck >= 1000)
+                {
+                    lastPressureCheck = Environment.TickCount64;
+                    if (ScanResources.UnderPressure()) throw new ScanMemoryLimitException();
+                }
+            }
             if (progress is null) return false;
             var tick = Environment.TickCount64;
             if (visitedEntries % 100 != 0 && tick - lastProgressTick < 80) return false;
@@ -164,55 +235,58 @@ public sealed class DirectoryScanner
         {
             progress?.Report(new ScanProgress(visitedEntries, path)
             {
+                AcrossDrives = multiple,
+                DriveStrategy = report.DriveStrategy,
                 IncludedFiles = includedFiles,
                 ExcludedFiles = report.EstimateExcludedFiles
             });
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        // Windows supplies file lengths in the directory entry. Skip small files before
-        // allocating a FileInfo or a full path, but still account for progress and cancellation.
-        bool IncludeEntry(ref FileSystemEntry entry)
+        // Null represents a skipped small file. Its name and FileInfo are never allocated.
+        FileSystemInfo? ReadEntry(ref FileSystemEntry entry) =>
+            !entry.IsDirectory && (entry.Attributes & FileAttributes.ReparsePoint) == 0
+                && entry.Length >= 0 && entry.Length <= minimumFileBytes ? null : entry.ToFileSystemInfo();
+        FileSystemEnumerable<FileSystemInfo?>.FindTransform? transform =
+            minimumFileBytes > 0 && OperatingSystem.IsWindows() && _enumerate is null ? ReadEntry : null;
+        IEnumerable<FileSystemInfo?> Entries(DirectoryInfo folder)
         {
-            if (entry.IsDirectory || (entry.Attributes & FileAttributes.ReparsePoint) != 0
-                || entry.Length < 0 || entry.Length > minimumFileBytes) return true;
-            if (VisitEntry()) PublishProgress(entry.ToFullPath());
-            report.EstimateExcludedFiles++;
-            return false;
-        }
-        FileSystemEnumerable<FileSystemInfo>.FindPredicate? earlyFilter =
-            minimumFileBytes > 0 && OperatingSystem.IsWindows() && _enumerate is null ? IncludeEntry : null;
-        IEnumerable<FileSystemInfo> Entries(DirectoryInfo folder)
-        {
-            if (earlyFilter is null)
+            if (transform is null)
                 return _enumerate?.Invoke(folder, options) ?? folder.EnumerateFileSystemInfos("*", options);
-            return new FileSystemEnumerable<FileSystemInfo>(folder.FullName,
-                static (ref FileSystemEntry entry) => entry.ToFileSystemInfo(), options)
-            {
-                ShouldIncludePredicate = earlyFilter
-            };
+            return new FileSystemEnumerable<FileSystemInfo?>(folder.FullName, transform, options);
         }
 
+        // Preserve the original traversal order for hard-link attribution and retained file nodes.
+        var canReadAhead = queues[0].Readers > 1;
         try
         {
-            while (pending.Count > 0)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (GC.GetTotalMemory(false) >= maximumManagedBytes || ScanResources.UnderPressure())
+                throw new ScanMemoryLimitException();
+            while (queues.Any(queue => queue.HasWork))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var (folder, id) = pending.Pop();
+                if (reader is null && (multiple || canReadAhead && pending.Count >= 4))
+                {
+                    reader = new DirectoryReadAhead(queues, Entries, cancellationToken);
+                }
+                var batch = reader?.Next();
+                var (folder, id) = batch is null ? pending.Pop() : (batch.Folder, batch.Id);
                 currentDirectoryId = id;
                 long retainedDirectBytes = 0;
                 try
                 {
-                    foreach (var item in Entries(folder))
+                    foreach (var item in batch?.Entries ?? Entries(folder))
                     {
-                        if (VisitEntry()) PublishProgress(item.FullName);
+                        if (VisitEntry()) PublishProgress(item?.FullName ?? folder.FullName);
+                        if (item is null) { report.EstimateExcludedFiles++; continue; }
                         if (excludedFullPath is not null && item is DirectoryInfo && IsSamePath(item.FullName, excludedFullPath))
                         {
                             MarkIncomplete(report.Nodes[id], ScanIncompleteReason.ReadError);
                             report.AddIssue(new ScanIssue(excludedFullPath, "scan-cache-excluded", "FF 扫描缓存目录已排除，避免把本次扫描输出再次计入扫描结果。"));
                             continue;
                         }
-                        if (earlyFilter is null && minimumFileBytes > 0 && item is FileInfo thresholdFile)
+                        if (transform is null && minimumFileBytes > 0 && item is FileInfo thresholdFile)
                         {
                             var belowEstimateThreshold = false;
                             try
@@ -227,7 +301,6 @@ public sealed class DirectoryScanner
                             if (belowEstimateThreshold) { report.EstimateExcludedFiles++; continue; }
                         }
                         if ((retainFileNodes || item is DirectoryInfo) && report.Nodes.Count >= nodeLimit) throw new ScanLimitException();
-                        if ((visitedEntries == 2 || visitedEntries % 256 == 0) && GC.GetTotalMemory(false) >= maximumManagedBytes) throw new ScanMemoryLimitException();
                         if (!retainFileNodes && item is FileInfo compactFile)
                         {
                             var previousCount = report.Nodes[id].UnlistedFileCount;
@@ -269,8 +342,9 @@ public sealed class DirectoryScanner
                                 Enumerated: blocked, Incomplete: blocked));
                         }
                         if (item is DirectoryInfo child && !node.LinkSkipped && !node.Incomplete)
-                            pending.Push((child, node.Id));
+                            (batch?.Source.Pending ?? pending).Push((child, node.Id));
                     }
+                    if (batch?.Error is { } error) ExceptionDispatchInfo.Throw(error);
                 }
                 catch (Exception ex) when (IsFileSystemError(ex))
                 {
@@ -278,7 +352,10 @@ public sealed class DirectoryScanner
                     report.AddIssue(ScanDiagnostics.Issue(folder.FullName, "enumerate", ex));
                 }
                 cancellationToken.ThrowIfCancellationRequested();
-                preview?.Invoke(new ScanPreview(folder.FullName, report.Nodes[id].ParentId is int parentId ? report.Nodes[parentId].Path : null,
+                if (batch is { Finished: false }) continue;
+                var parent = report.Nodes[id].ParentId;
+                var previewParent = parent is null || (multiple && parent == 0) ? null : report.Nodes[parent.Value].Path;
+                preview?.Invoke(new ScanPreview(folder.FullName, previewParent,
                     report.Nodes[id].Name, checked(retainedDirectBytes + report.Nodes[id].UnlistedFileBytes), true, report.Nodes[id].Incomplete));
                 currentDirectoryId = null;
             }
@@ -291,7 +368,7 @@ public sealed class DirectoryScanner
         catch (ScanMemoryLimitException)
         {
             MarkUnfinished(ScanIncompleteReason.MemoryLimit);
-            report.AddIssue(new ScanIssue(fullPath, "memory-limit", $"Managed heap reached the configured {maximumManagedBytes} byte budget; results are partial."));
+            report.AddIssue(new ScanIssue(fullPath, "memory-limit", "系统可用内存不足或已达到本次扫描预算，结果仅包含已读项。"));
         }
         catch (ScanLimitException)
         {
@@ -303,6 +380,7 @@ public sealed class DirectoryScanner
             report.Cancelled = true;
             MarkUnfinished(ScanIncompleteReason.Cancelled);
         }
+        finally { reader?.Dispose(); }
         if (report.MeasuresAllocatedSpace)
             foreach (var node in report.Nodes) if (node.Incomplete || node.LinkSkipped) node.TotalAllocatedBytes = null;
         // Child IDs always follow their parents. Reverse aggregation avoids recursive stack overflow.
@@ -328,6 +406,8 @@ public sealed class DirectoryScanner
         report.FinishedUtc = DateTime.UtcNow;
         progress?.Report(new ScanProgress(visitedEntries, fullPath)
         {
+            AcrossDrives = multiple,
+            DriveStrategy = report.DriveStrategy,
             IncludedFiles = report.Root.TotalFiles,
             ExcludedFiles = report.EstimateExcludedFiles
         });
@@ -418,9 +498,10 @@ public sealed class DirectoryScanner
         node.Incomplete = true;
         node.IncompleteReasons |= reason;
     }
+    // Both inputs are already absolute (FileSystemInfo.FullName and the normalized cache path).
     private static bool IsSamePath(string left, string right) =>
-        Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)).Equals(
-            Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)), StringComparison.OrdinalIgnoreCase);
+        Path.TrimEndingDirectorySeparator(left.AsSpan()).Equals(
+            Path.TrimEndingDirectorySeparator(right.AsSpan()), StringComparison.OrdinalIgnoreCase);
     private sealed class DetailWriteException(string message, Exception inner) : Exception(message, inner) { }
     private sealed class ScanLimitException : Exception { }
     private sealed class ScanMemoryLimitException : Exception { }

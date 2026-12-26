@@ -20,7 +20,7 @@ internal static class ScanHistory
             && string.Equals(Path.GetFileName(path), "snapshot.json", StringComparison.OrdinalIgnoreCase);
     }
 
-    public static void Save(ScanReport report, DirectoryIndex index, string? rootDirectory = null, CancellationToken cancellationToken = default)
+    public static string SaveSnapshot(ScanReport report, string? rootDirectory = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var originalDetailsPath = report.FileDetailsPath;
@@ -65,7 +65,6 @@ internal static class ScanHistory
             if (!Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory);
             throw;
         }
-        ScanHistoryOverview.TryWrite(snapshot, ScanHistoryOverview.SnapshotStamp(snapshot), report, index);
         // Only remove known files in this application's completed history folders.
         foreach (var expired in Directory.GetDirectories(rootDirectoryPath, "scan-*")
             .Where(d => (File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0 && File.Exists(Path.Combine(d, "snapshot.json")))
@@ -79,5 +78,6 @@ internal static class ScanHistory
             }
             if (!Directory.EnumerateFileSystemEntries(expired).Any()) Directory.Delete(expired);
         }
+        return snapshot;
     }
 }

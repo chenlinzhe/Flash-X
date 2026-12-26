@@ -1,6 +1,6 @@
 namespace FolderScope.Core;
 
-/// <summary>Scans available logical drives in sequence and combines them under one synthetic computer root.</summary>
+/// <summary>Combines logical drives under one root, queuing partitions of the same disk together.</summary>
 public static class ComputerScanner
 {
     public const string SelectionName = "整个电脑";
@@ -40,6 +40,36 @@ public static class ComputerScanner
         }
 
         var scanner = new DirectoryScanner();
+        if (OperatingSystem.IsWindows() && drives.Length > 0 && minimumFileBytes > 0 && !measureAllocatedSpace && !retainFileNodes
+            && nodeLimit > drives.Length && !cancellationToken.IsCancellationRequested)
+        {
+            progress?.Report(new ScanProgress(0, "正在识别物理磁盘…") { AcrossDrives = true });
+            VolumeLayout.Plan plan;
+            try
+            {
+                plan = VolumeLayout.CreatePlan(drives, Environment.ProcessorCount, VolumeLayout.Identify,
+                    cancellationToken, maximumManagedBytes);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                report.Cancelled = true;
+                MarkQueueIncomplete(report, ScanIncompleteReason.Cancelled);
+                report.FinishedUtc = DateTime.UtcNow;
+                return report;
+            }
+            report.DriveStrategy = plan.Description;
+            if (plan.Volumes.Length > 0)
+            {
+                scanner.ScanVolumes(report, plan, cancellationToken, progress, nodeLimit,
+                    maximumManagedBytes, fileDetails, excludedCacheDirectory, preview);
+                if (report.Cancelled || (report.Root.IncompleteReasons & (ScanIncompleteReason.NodeLimit
+                    | ScanIncompleteReason.MemoryLimit | ScanIncompleteReason.DetailStorage)) != 0)
+                    return report;
+            }
+            // An unidentified volume could share hardware with any known disk.
+            // Only open it after all identified volumes have finished.
+            drives = plan.Deferred;
+        }
         for (var driveIndex = 0; driveIndex < drives.Length; driveIndex++)
         {
             if (cancellationToken.IsCancellationRequested)
@@ -79,12 +109,12 @@ public static class ComputerScanner
                 var offset = report.Nodes.Count;
                 var remainingNodes = nodeLimit - offset;
                 var childReport = scanner.Scan(driveRoot, cancellationToken,
-                    new DriveProgress(progress, drive.Name, driveIndex + 1, drives.Length), remainingNodes,
+                    new DriveProgress(progress, drive.Name, driveIndex + 1, drives.Length, report.DriveStrategy), remainingNodes,
                     maximumManagedBytes, retainFileNodes, measureAllocatedSpace, fileDetails,
                     minimumFileBytes, excludedForDrive, offset, preview);
                 MergeDrive(report, childReport, drive.Name);
                 if (childReport.Cancelled
-                    || (childReport.Root.IncompleteReasons & ScanIncompleteReason.MemoryLimit) != 0) break;
+                    || (childReport.Root.IncompleteReasons & (ScanIncompleteReason.MemoryLimit | ScanIncompleteReason.DetailStorage)) != 0) break;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -175,8 +205,11 @@ public static class ComputerScanner
     private static bool IsDriveError(Exception ex) => ex is IOException or UnauthorizedAccessException
         or System.Security.SecurityException or ArgumentException or System.ComponentModel.Win32Exception;
 
-    private sealed class DriveProgress(IProgress<ScanProgress>? target, string drive, int index, int count) : IProgress<ScanProgress>
+    private sealed class DriveProgress(IProgress<ScanProgress>? target, string drive, int index, int count, string? strategy) : IProgress<ScanProgress>
     {
-        public void Report(ScanProgress value) => target?.Report(value with { Path = $"[{index}/{count}] {drive} · {value.Path}" });
+        public void Report(ScanProgress value) => target?.Report(value with
+        {
+            Path = $"[{index}/{count}] {drive} · {value.Path}", DriveStrategy = strategy
+        });
     }
 }

@@ -68,12 +68,13 @@ internal sealed record ScanHistoryOverview(
         }
     }
 
-    internal static void TryWrite(string snapshot, (long Length, DateTime WriteUtc) stamp, ScanReport report, DirectoryIndex index)
+    internal static void TryWrite(string snapshot, (long Length, DateTime WriteUtc)? expectedStamp, ScanReport report, DirectoryIndex index)
     {
         string? pending = null;
         try
         {
-            if (SnapshotStamp(snapshot) != stamp) return;
+            var stamp = SnapshotStamp(snapshot);
+            if (expectedStamp.HasValue && expectedStamp.Value != stamp) return;
             var children = index.Children.GetValueOrDefault(0) ?? [];
             var entries = children.Take(EntryLimit)
                 .Select(node => new OverviewEntry(node, index.DirectDirectories.GetValueOrDefault(node.Id))).ToArray();

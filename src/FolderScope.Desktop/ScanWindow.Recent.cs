@@ -71,8 +71,14 @@ public sealed partial class ScanWindow
         _recentButton.ToolTip = null;
         try
         {
+            if (report.Root.IncompleteReasons.HasFlag(ScanIncompleteReason.MemoryLimit))
+            {
+                _recentButton.Content = "内存保护 · 已跳过 7 天统计";
+                return;
+            }
             var token = cancellation.Token;
-            var result = await Task.Run(() => RecentFiles.Calculate(report, token), token);
+            var limit = CurrentMemoryLimit();
+            var result = await Task.Run(() => RecentFiles.Calculate(report, token, limit), token);
             if (token.IsCancellationRequested || !ReferenceEquals(report, _report)) return;
             DisplayRecentFiles(report, result);
         }
@@ -81,7 +87,7 @@ public sealed partial class ScanWindow
             or ArgumentException or JsonException or OverflowException or System.Security.SecurityException or NotSupportedException)
         {
             if (cancellation.IsCancellationRequested || !ReferenceEquals(report, _report)) return;
-            _recentButton.Content = "7 天新增 · 明细不可用";
+            _recentButton.Content = "7 天新增 · 暂不可用";
             _recentButton.ToolTip = ex.Message;
             ToolTipService.SetShowOnDisabled(_recentButton, true);
         }
@@ -235,9 +241,10 @@ public sealed partial class ScanWindow
             hint.Text = "正在核对原清单的文件大小和创建时间…";
             try
             {
+                var limit = CurrentMemoryLimit();
                 var (updated, direct) = await Task.Run(() =>
                 {
-                    var result = RecentFiles.Refresh(report, request.Token);
+                    var result = RecentFiles.Refresh(report, request.Token, limit);
                     var filesInFolder = parent is null ? null : result.FolderFiles(report, parent.Id, children ?? [], request.Token);
                     return (result, filesInFolder);
                 }, request.Token);

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -9,7 +10,50 @@ namespace FolderScope.Core;
 public static class ReportWriter
 {
     private static readonly JsonSerializerOptions ExportJson = new() { WriteIndented = true };
-    private static readonly JsonSerializerOptions HistoryJson = new() { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault };
+    private static readonly JsonSerializerOptions HistoryJson = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault,
+        Converters = { new HistoryNodesWriter() }
+    };
+
+    // The generated writer handles one node at a time, so a large scan never has to
+    // fit in a single serialization buffer and stream cancellation remains effective.
+    private sealed class HistoryNodesWriter : JsonConverter<List<ScanNode>>
+    {
+        public override void Write(Utf8JsonWriter writer, List<ScanNode> nodes, JsonSerializerOptions options)
+        {
+            var writeNode = HistoryNodeJson.Default.ScanNode.SerializeHandler!;
+            writer.WriteStartArray();
+            foreach (var node in nodes)
+            {
+                writeNode(writer, node);
+            }
+            writer.WriteEndArray();
+        }
+
+        public override List<ScanNode> Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+            => throw new NotSupportedException("Use ReportReader for snapshot validation.");
+    }
+
+    private sealed class HistoryBuffer(Stream output) : IBufferWriter<byte>
+    {
+        private const int BlockSize = 256 * 1024;
+        private readonly ArrayBufferWriter<byte> _buffer = new(BlockSize);
+
+        public void Advance(int count)
+        {
+            _buffer.Advance(count);
+            if (_buffer.WrittenCount >= BlockSize) Drain();
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => _buffer.GetMemory(sizeHint);
+        public Span<byte> GetSpan(int sizeHint = 0) => _buffer.GetSpan(sizeHint);
+        public void Drain()
+        {
+            output.Write(_buffer.WrittenSpan);
+            _buffer.ResetWrittenCount();
+        }
+    }
 
     public static void Write(ScanReport report, string destination, CancellationToken cancellationToken = default) =>
         Write(report, destination, ExportJson, cancellationToken);
@@ -32,7 +76,15 @@ public static class ReportWriter
         {
             using (var stream = new CancellableOutputStream(temporary, cancellationToken))
             {
-                if (extension == ".json") JsonSerializer.Serialize(stream, report, json);
+                if (extension == ".json" && json == HistoryJson)
+                {
+                    var buffer = new HistoryBuffer(stream);
+                    using var writer = new Utf8JsonWriter(buffer);
+                    JsonSerializer.Serialize(writer, report, json);
+                    writer.Flush();
+                    buffer.Drain();
+                }
+                else if (extension == ".json") JsonSerializer.Serialize(stream, report, json);
                 else if (extension == ".csv") WriteCsv(report, stream);
                 else WriteXml(report, stream);
                 stream.Flush(true);
@@ -148,3 +200,7 @@ public static class ReportWriter
         writer.WriteEndElement();
     }
 }
+
+[JsonSerializable(typeof(ScanNode))]
+[JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault)]
+internal partial class HistoryNodeJson : JsonSerializerContext;
