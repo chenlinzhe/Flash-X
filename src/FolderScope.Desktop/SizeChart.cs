@@ -15,7 +15,7 @@ public sealed class SizeChart : Canvas
     public SizeChart()
     {
         Background = Brushes.White;
-        MinHeight = 140;
+        ClipToBounds = true;
         SizeChanged += (_, _) => InvalidateVisual();
         MouseLeftButtonDown += (_, e) =>
         {
@@ -47,6 +47,7 @@ public sealed class SizeChart : Canvas
         var radius = Math.Min(ActualHeight / 2 - 8, ActualWidth * .25);
         var center = new Point(radius + 10, ActualHeight / 2);
         var angle = -Math.PI / 2;
+        var labelRows = Math.Max(1, (int)((ActualHeight - 6) / 18));
         for (var i = 0; i < shown.Count; i++)
         {
             var node = shown[i]; var fraction = node.TotalBytes / total;
@@ -69,10 +70,13 @@ public sealed class SizeChart : Canvas
             }
             dc.DrawGeometry(brush, new Pen(Brushes.White, 1), shape);
             if (node.Id >= 0) _hits.Add((shape, node));
+            if (i >= labelRows) continue;
             var text = new FormattedText($"{node.Name}  {fraction:P1}", System.Globalization.CultureInfo.CurrentCulture, FlowDirection.LeftToRight, new Typeface("Tahoma"), 12, Brushes.Black, VisualTreeHelper.GetDpi(this).PixelsPerDip);
             text.MaxTextWidth = Math.Max(1, ActualWidth * .48 - 12);
-            dc.DrawRectangle(brush, null, new Rect(ActualWidth * .52, 10 + i * 20, 10, 10));
-            dc.DrawText(text, new Point(ActualWidth * .52 + 15, 7 + i * 20));
+            text.MaxLineCount = 1;
+            text.Trimming = TextTrimming.CharacterEllipsis;
+            dc.DrawRectangle(brush, null, new Rect(ActualWidth * .52, 7 + i * 18, 10, 10));
+            dc.DrawText(text, new Point(ActualWidth * .52 + 15, 4 + i * 18));
         }
     }
 }

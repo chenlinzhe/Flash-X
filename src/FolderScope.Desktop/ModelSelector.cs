@@ -14,6 +14,7 @@ internal sealed class ModelSelector : ComboBox
     private int _refreshVersion;
     internal event Action<string>? Failure;
     internal event Action<ModelSettings>? DefaultChanged;
+    internal event Action? Ready;
 
     internal ModelSelector(Func<ModelSettings>? read = null, Func<ModelSettings, ModelSettings>? save = null)
     {
@@ -43,7 +44,7 @@ internal sealed class ModelSelector : ComboBox
                 Display(saved, ConfiguredProfiles(saved));
                 DefaultChanged?.Invoke(saved);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
                 or InvalidOperationException or JsonException or Win32Exception)
             {
                 RefreshModels();
@@ -62,7 +63,7 @@ internal sealed class ModelSelector : ComboBox
                 });
                 if (version == _refreshVersion && IsLoaded) Display(settings, profiles);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
                 or InvalidOperationException or JsonException or Win32Exception)
             {
                 if (version == _refreshVersion && IsLoaded) Failure?.Invoke("模型配置未读取：" + ex.Message);
@@ -78,7 +79,7 @@ internal sealed class ModelSelector : ComboBox
             var settings = _read();
             Display(settings, ConfiguredProfiles(settings));
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or JsonException)
         { Failure?.Invoke("模型配置未读取：" + ex.Message); }
     }
@@ -100,5 +101,6 @@ internal sealed class ModelSelector : ComboBox
                 : "请在模型设置中先配置模型";
         }
         finally { _refreshing = false; }
+        Ready?.Invoke();
     }
 }

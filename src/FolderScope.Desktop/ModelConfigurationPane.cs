@@ -38,31 +38,33 @@ internal sealed class ModelConfigurationPane : Grid
         _testClient = testClient;
         _profiles = settings.ModelProfiles!.ToList();
         _defaultKey = settings.DefaultProfileKey!;
-        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(275), MinWidth = 190 });
-        ColumnDefinitions.Add(new ColumnDefinition());
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star), MinWidth = 190, MaxWidth = 300 });
+        ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
         var catalog = new DockPanel { Margin = new Thickness(0, 0, 16, 0) };
         var add = Button("添加自定义模型");
         SetTop(catalog, _query);
         SetTop(catalog, add);
-        ModelGrouping.Configure(_list, () => _defaultKey);
+        ModelGrouping.Configure(_list, () => _defaultKey, _query);
         catalog.Children.Add(_list);
         Children.Add(catalog);
 
         var editor = new StackPanel { Margin = new Thickness(2, 0, 0, 0) };
         editor.Children.Add(new TextBlock { Text = "文字模型", FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8) });
         editor.Children.Add(_active);
-        void Field(string title, Control input)
+        TextBlock Field(string title, Control input)
         {
-            editor.Children.Add(new TextBlock { Text = title, Margin = new Thickness(0, 7, 0, 4) });
+            var label = new TextBlock { Text = title, Margin = new Thickness(0, 7, 0, 4) };
+            editor.Children.Add(label);
             System.Windows.Automation.AutomationProperties.SetName(input, title);
             editor.Children.Add(input);
+            return label;
         }
         Field("显示名称", _name);
         Field("模型 ID", _model);
-        Field("API 地址", _url);
         Field("接口协议", _protocol);
-        Field("Codex CLI 路径", _command);
-        Field("厂商共享 API 密钥", _key);
+        var urlLabel = Field("API 地址", _url);
+        var commandLabel = Field("Codex CLI 路径", _command);
+        var keyLabel = Field("厂商共享 API 密钥", _key);
         editor.Children.Add(_forget);
         editor.Children.Add(_keyHint);
         var actions = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
@@ -104,7 +106,15 @@ internal sealed class ModelConfigurationPane : Grid
             CancelTestResult();
         };
         foreach (var input in new[] { _url, _model, _name, _command }) input.TextChanged += (_, _) => CancelTestResult();
-        _protocol.SelectionChanged += (_, _) => CancelTestResult();
+        _protocol.SelectionChanged += (_, _) =>
+        {
+            CancelTestResult();
+            var local = _protocol.SelectedItem as string == "codex-cli";
+            commandLabel.Visibility = _command.Visibility = local ? Visibility.Visible : Visibility.Collapsed;
+            urlLabel.Visibility = _url.Visibility = keyLabel.Visibility = _key.Visibility =
+                _forget.Visibility = local ? Visibility.Collapsed : Visibility.Visible;
+            UpdateConnectionHint();
+        };
         _forget.Unchecked += (_, _) => CancelTestResult();
         _test.Click += async (_, _) => await TestAsync();
         _default.Click += (_, _) =>
@@ -193,16 +203,21 @@ internal sealed class ModelConfigurationPane : Grid
         _url.Text = profile.BaseUrl;
         _model.Text = profile.Model;
         _command.Text = profile.CodexCommand;
-        var local = profile.ClientType == "codex-cli";
-        _command.IsEnabled = local;
-        _url.IsEnabled = _key.IsEnabled = _forget.IsEnabled = !local;
-        _model.ToolTip = local ? "留空使用 CLI 内置默认模型（独立于全局开发配置）" : "填写服务支持的模型 ID";
         _protocol.SelectedItem = profile.ClientType;
         _key.Clear();
         _forget.IsChecked = false;
-        _keyHint.Text = profile.ProtectedKey.Length > 0 ? "该厂商已有密钥，所有同类模型共享。留空沿用，输入新值替换。" : "为该厂商填写一次密钥，同类模型即可共享。";
-        if (local) _keyHint.Text = "沿用本机登录及 Windows 代理；模型 ID 留空使用 CLI 内置默认，不继承全局开发配置。";
+        UpdateConnectionHint();
         SetStatus("");
+    }
+
+    private void UpdateConnectionHint()
+    {
+        var local = _protocol.SelectedItem as string == "codex-cli";
+        _model.ToolTip = local ? "留空使用 CLI 默认模型" : "填写服务支持的模型 ID";
+        _keyHint.Text = local ? "沿用本机登录与代理。留空模型 ID 使用 CLI 默认模型。"
+            : _profiles.Any(p => p.Key == _selectedKey && p.ProtectedKey.Length > 0)
+                ? "本厂商共用密钥。留空沿用，输入新值替换。"
+                : "填写一次密钥，本厂商的模型即可共用。";
     }
 
     private async Task TestAsync()
@@ -230,7 +245,7 @@ internal sealed class ModelConfigurationPane : Grid
             if (ReferenceEquals(_testCancellation, pending))
                 SetStatus("测试已取消或超时，请重试。");
         }
-        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidOperationException or FormatException
+        catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or InvalidOperationException or FormatException
             or JsonException or System.ComponentModel.Win32Exception)
         { if (!pending.IsCancellationRequested) SetStatus(ex.Message); }
         finally

@@ -34,11 +34,14 @@ internal static class ModelGrouping
         return (profiles, defaultKey);
     }
 
-    internal static void Configure(ListBox list, Func<string> defaultKey)
+    internal static void Configure(ListBox list, Func<string> defaultKey, TextBox query)
     {
         ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
         var expander = new FrameworkElementFactory(typeof(Expander));
-        expander.SetValue(Expander.IsExpandedProperty, false);
+        expander.SetBinding(Expander.IsExpandedProperty, new Binding(nameof(TextBox.Text))
+        {
+            Source = query, Converter = new HasQuery(), Mode = BindingMode.OneWay
+        });
         expander.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 3, 0, 5));
         expander.SetBinding(HeaderedContentControl.HeaderProperty, new Binding { Converter = new GroupHeader(defaultKey) });
         expander.AppendChild(new FrameworkElementFactory(typeof(ItemsPresenter)));
@@ -69,6 +72,14 @@ internal static class ModelGrouping
         var view = new ListCollectionView(profiles);
         view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(ModelProfile.ProviderId)));
         return view;
+    }
+
+    private sealed class HasQuery : IValueConverter
+    {
+        public object Convert(object value, Type targetType, object parameter, CultureInfo culture) =>
+            !string.IsNullOrWhiteSpace(value as string);
+        public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture) =>
+            throw new NotSupportedException();
     }
 
     private sealed class GroupHeader(Func<string> defaultKey) : IValueConverter

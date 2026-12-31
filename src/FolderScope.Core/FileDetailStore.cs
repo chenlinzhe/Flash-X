@@ -54,7 +54,7 @@ public sealed class FileDetailStore : IDisposable
         };
         _line.ResetWrittenCount();
         _json.Reset(_line);
-        JsonSerializer.Serialize(_json, stored);
+        HistoryNodeJson.Default.ScanNode.SerializeHandler!(_json, stored);
         _json.Flush();
         var end = checked(_writtenBytes + _line.WrittenCount + 1);
         _writer.Write(_line.WrittenSpan);
@@ -280,15 +280,114 @@ public sealed class FileDetailStore : IDisposable
     public static IEnumerable<ScanNode> ReadAllFiles(string path, Guid? expectedStoreId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
         stream.Position = ReadHeader(stream, expectedStoreId);
-        using var reader = new StreamReader(stream, Encoding.UTF8);
-        while (reader.ReadLine() is { } line)
+        foreach (var file in ReadRecords(stream, cancellationToken)) yield return file;
+    }
+
+    private static IEnumerable<ScanNode> ReadRecords(FileStream stream, CancellationToken token)
+    {
+        // Parse JSONL directly as UTF-8 instead of decoding a string and transcoding every line back.
+        var buffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
+        var buffered = 0;
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var file = JsonSerializer.Deserialize<ScanNode>(line) ?? throw new InvalidDataException("Empty file record.");
-            ValidateFileRecord(file);
-            yield return file;
+            while (true)
+            {
+                token.ThrowIfCancellationRequested();
+                var count = stream.Read(buffer, buffered, buffer.Length - buffered);
+                var end = buffered + count;
+                var start = 0;
+                while (start < end)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var newline = Array.IndexOf(buffer, (byte)'\n', start, end - start);
+                    if (newline < 0 && count != 0) break;
+                    var length = (newline < 0 ? end : newline) - start;
+                    var file = JsonSerializer.Deserialize<ScanNode>(buffer.AsSpan(start, length))
+                        ?? throw new InvalidDataException("Empty file record.");
+                    ValidateFileRecord(file);
+                    yield return file;
+                    start += length + 1;
+                }
+                if (count == 0) yield break;
+                buffered = end - start;
+                if (buffered == buffer.Length)
+                {
+                    if (buffer.Length >= 1024 * 1024) throw new InvalidDataException("文件明细单条记录过大。");
+                    var larger = ArrayPool<byte>.Shared.Rent(buffer.Length * 2);
+                    buffer.CopyTo(larger, 0);
+                    ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = larger;
+                }
+                else if (buffered > 0) Buffer.BlockCopy(buffer, start, buffer, 0, buffered);
+            }
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
+    // One optional cache per displayed snapshot, populated by the first complete traversal.
+    // Memory-constrained machines and large scans keep using the streaming path.
+    public sealed class QueryCache
+    {
+        private sealed record Entry(Guid Id, string Path, long Length, long Ticks, List<ScanNode> Files);
+        private Entry? _entry;
+        private int _building;
+
+        public IEnumerable<ScanNode> Read(ScanReport report, long budget, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var path = report.FileDetailsPath ?? throw new InvalidDataException("没有文件明细。");
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+            stream.Position = ReadHeader(stream, report.FileDetailsStoreId);
+            var ticks = File.GetLastWriteTimeUtc(stream.SafeFileHandle).Ticks;
+            var length = stream.Length;
+            var entry = Volatile.Read(ref _entry);
+            if (entry is not null && entry.Id == report.FileDetailsStoreId && entry.Path == path
+                && entry.Length == length && entry.Ticks == ticks)
+            {
+                foreach (var file in entry.Files)
+                {
+                    token.ThrowIfCancellationRequested();
+                    yield return file;
+                }
+                yield break;
+            }
+
+            const long MiB = 1024 * 1024;
+            var allowance = Math.Min(128 * MiB, Math.Min(budget / 12, (budget - GC.GetTotalMemory(false)) / 4));
+            var canCache = report.FileDetailsStoreId.HasValue && allowance > 0 && length <= 2 * allowance
+                && report.Root.TotalFiles <= allowance / 256 && !ScanResources.UnderPressure();
+            var owner = canCache && Interlocked.CompareExchange(ref _building, 1, 0) == 0;
+            try
+            {
+                List<ScanNode>? files = owner ? new List<ScanNode>((int)report.Root.TotalFiles) : null;
+                long totalFiles = 0, totalBytes = 0;
+                foreach (var file in ReadRecords(stream, token))
+                {
+                    if (file.ParentId is not int parent || (uint)parent >= report.Nodes.Count || !report.Nodes[parent].IsDirectory)
+                        throw new InvalidDataException("文件明细与目录不匹配。");
+                    if (file.TotalBytes > report.Root.TotalBytes - totalBytes)
+                        throw new InvalidDataException("文件明细大小超过扫描汇总。");
+                    totalFiles += file.TotalFiles;
+                    totalBytes += file.TotalBytes;
+                    if (files is not null)
+                    {
+                        allowance -= 320L + 2L * (file.PathLength + file.Name.Length);
+                        if (allowance < 0 || (files.Count % 4096 == 0 &&
+                            (GC.GetTotalMemory(false) >= budget - 64 * MiB || ScanResources.UnderPressure())))
+                            files = null;
+                        else files.Add(file);
+                    }
+                    yield return file;
+                }
+                token.ThrowIfCancellationRequested();
+                if (totalFiles != report.Root.TotalFiles || totalBytes != report.Root.TotalBytes)
+                    throw new InvalidDataException("文件明细数量或大小与扫描记录不符。");
+                if (files is not null && report.FileDetailsStoreId is Guid id)
+                    Volatile.Write(ref _entry, new Entry(id, path, length, ticks, files));
+            }
+            finally { if (owner) Volatile.Write(ref _building, 0); }
         }
     }
     private static void ValidateFileRecord(ScanNode node)
@@ -330,6 +429,31 @@ public sealed class FileDetailStore : IDisposable
         }
         return new(files, false);
     }
+
+    // File IDs in disk-backed snapshots may repeat. Locate a result by its full path
+    // and collect its page in a single pass, even when the optional index is absent.
+    public static (StoredFilePage Page, int Offset) LocatePage(string path, int parentId, string targetPath,
+        int limit, CancellationToken token, Guid? expectedStoreId)
+    {
+        if (limit is < 1 or > 10000) throw new ArgumentOutOfRangeException(nameof(limit));
+        var files = new List<ScanNode>();
+        var offset = 0;
+        var found = false;
+        foreach (var file in ReadDirectoryFiles(path, parentId, token, expectedStoreId))
+        {
+            if (files.Count == limit)
+            {
+                if (found) return (new StoredFilePage(files, true), offset);
+                offset = checked(offset + limit);
+                files.Clear();
+            }
+            files.Add(file);
+            if (file.Path.Equals(targetPath, StringComparison.Ordinal)) found = true;
+        }
+        if (found) return (new StoredFilePage(files, false), offset);
+        throw new InvalidDataException("原扫描记录中找不到所选文件。");
+    }
+
     public static StoredFilePage ReadLargest(string path, int parentId, int limit = 1000, CancellationToken cancellationToken = default, Guid? expectedStoreId = null, Func<ScanNode, bool>? filter = null)
     {
         if (limit < 1 || limit > 10000) throw new ArgumentOutOfRangeException(nameof(limit));

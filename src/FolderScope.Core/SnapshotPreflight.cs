@@ -5,8 +5,32 @@ namespace FolderScope.Core;
 // Bounded token buffer: validates envelope/counts without retaining a JSON DOM.
 internal static class SnapshotPreflight
 {
-    public static void Validate(Stream stream, int maximumNodes, CancellationToken token)
+    // Positions refer to complete objects in the original UTF-8 stream, including any BOM.
+    internal readonly record struct NodeBlock(long Start, long End, int Count);
+    internal sealed class NodeLayout
     {
+        internal long ArrayStart;
+        internal long ArrayEnd;
+        internal List<NodeBlock> Blocks { get; } = [];
+        private long _start;
+        private int _count;
+
+        internal void StartObject(long position)
+        {
+            if (_count++ == 0) _start = position;
+        }
+
+        internal void EndObject(long position, bool flush = false)
+        {
+            if (_count == 0 || (!flush && position - _start < 256 * 1024)) return;
+            Blocks.Add(new NodeBlock(_start, position, _count));
+            _count = 0;
+        }
+    }
+
+    public static NodeLayout? Validate(Stream stream, int maximumNodes, CancellationToken token, bool collectBlocks = false)
+    {
+        var layout = collectBlocks ? new NodeLayout() : null;
         var buffer = new byte[65536];
         // Utf8JsonReader expects the BOM to have been removed by the stream caller.
         var buffered = 0;
@@ -17,8 +41,9 @@ internal static class SnapshotPreflight
             if (prefixRead == 0) break;
             buffered += prefixRead;
         }
-        if (buffered == 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF)
-            buffered = 0;
+        var hasBom = buffered == 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF;
+        long bufferStart = hasBom ? 3 : 0;
+        if (hasBom) buffered = 0;
         var state = new JsonReaderState();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         string? property = null;
@@ -61,29 +86,46 @@ internal static class SnapshotPreflight
                     {
                         if (reader.TokenType != JsonTokenType.StartArray) throw new InvalidDataException("Snapshot collection must be an array.");
                         array = property;
+                        if (layout is not null && array == "Nodes")
+                            layout.ArrayStart = bufferStart + reader.TokenStartIndex;
                     }
                     property = null;
                 }
                 if (array is not null && reader.CurrentDepth == 2 && reader.TokenType != JsonTokenType.EndObject)
                 {
                     if (reader.TokenType != JsonTokenType.StartObject) throw new InvalidDataException("Snapshot collection entry must be an object.");
-                    if (array == "Nodes" && ++nodes > maximumNodes) throw new InvalidDataException("Snapshot node limit exceeded.");
+                    if (array == "Nodes")
+                    {
+                        if (++nodes > maximumNodes) throw new InvalidDataException("Snapshot node safety limit exceeded.");
+                        layout?.StartObject(bufferStart + reader.TokenStartIndex);
+                    }
                     if (array == "Issues" && ++issues > 10000) throw new InvalidDataException("Snapshot error detail limit exceeded.");
                     // Validate tokens in a complete entry without running the envelope logic for each field.
                     // TrySkip leaves the reader in place when the entry spans buffers.
                     reader.TrySkip();
                 }
-                if (reader.CurrentDepth == 1 && reader.TokenType == JsonTokenType.EndArray) array = null;
+                if (array == "Nodes" && reader.CurrentDepth == 2 && reader.TokenType == JsonTokenType.EndObject)
+                    layout?.EndObject(bufferStart + reader.BytesConsumed);
+                if (reader.CurrentDepth == 1 && reader.TokenType == JsonTokenType.EndArray)
+                {
+                    if (layout is not null && array == "Nodes")
+                    {
+                        layout.ArrayEnd = bufferStart + reader.TokenStartIndex;
+                        layout.EndObject(layout.ArrayEnd, flush: true);
+                    }
+                    array = null;
+                }
             }
             var consumed = checked((int)reader.BytesConsumed);
             state = reader.CurrentState;
             buffer.AsSpan(consumed, buffered - consumed).CopyTo(buffer);
             buffered -= consumed;
+            bufferStart += consumed;
             if (final)
             {
                 if (!started || !ended || !seen.Contains("Schema") || !seen.Contains("Nodes"))
                     throw new InvalidDataException("Snapshot envelope is incomplete.");
-                return;
+                return layout;
             }
             if (buffered == buffer.Length)
             {

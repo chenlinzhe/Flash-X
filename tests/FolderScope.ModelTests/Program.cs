@@ -30,6 +30,12 @@ internal static class Program
         Directory.CreateDirectory(folder);
         try
         {
+            CheckFolderNavigation(folder);
+            if (args.Contains("--navigation-only"))
+            {
+                Console.WriteLine($"PASS {_checks} folder navigation checks.");
+                return;
+            }
             var path = Path.Combine(folder, "models.json");
             var keyA = ModelSettings.EncryptKey("test-key-A");
             var keyB = ModelSettings.EncryptKey("test-key-B");
@@ -163,7 +169,8 @@ internal static class Program
             });
             using var uiHttp = new HttpClient(uiHandler);
             var pane = new ModelConfigurationPane(initial, uiHttp);
-            var window = new Window { Content = pane, Width = 920, Height = 650, Resources = InterfaceTheme.Create() };
+            var window = new Window { Content = pane, Width = 920, Height = 650, Resources = InterfaceTheme.Create(),
+                Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false };
             window.Show();
             try
             {
@@ -233,7 +240,8 @@ internal static class Program
                 "Failed default save restores prior selection and reports failure");
 
             var statePane = new ModelConfigurationPane(deepseek);
-            var stateWindow = new Window { Content = statePane, Width = 1000, Height = 720 };
+            var stateWindow = new Window { Content = statePane, Width = 1000, Height = 720,
+                Left = -20000, Top = -20000, ShowInTaskbar = false, ShowActivated = false };
             stateWindow.Show();
             try
             {
@@ -356,6 +364,208 @@ internal static class Program
             var blocked = Path.Combine(folder, "blocked");
             if (Directory.Exists(blocked) && !Directory.EnumerateFileSystemEntries(blocked).Any()) Directory.Delete(blocked);
             if (!Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+        }
+    }
+
+    private static void CheckFolderNavigation(string folder)
+    {
+        var root = Path.Combine(folder, "browse");
+        var parent = Path.Combine(root, "parent");
+        var child = Path.Combine(parent, "child.dll");
+        var leaf = Path.Combine(child, "find-this-folder");
+        var file = Path.Combine(parent, "README");
+        var details = Path.Combine(folder, "details.jsonl");
+        var snapshot = Path.Combine(folder, "browse.json");
+        Directory.CreateDirectory(leaf);
+        File.WriteAllText(file, "small file");
+        var oldContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(Dispatcher.CurrentDispatcher));
+        var history = Path.Combine(folder, "navigation-history");
+        var window = new ScanWindow(null) { HistoryDirectory = history };
+        try
+        {
+            using (var store = new FolderScope.Core.FileDetailStore(details))
+                FolderScope.Core.ReportWriter.Write(new FolderScope.Core.DirectoryScanner().Scan(root,
+                    retainFileNodes: false, fileDetails: store), snapshot);
+            var load = (Task)typeof(ScanWindow).GetMethod("LoadReport", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(window, new object?[] { snapshot, false })!;
+            PumpUntil(() => load.IsCompleted);
+            load.GetAwaiter().GetResult();
+            var table = Field<DataGrid>(window, "_table");
+            var path = Field<TextBlock>(window, "_selectedPath");
+            var input = Field<TextBox>(window, "_searchInput");
+            var minimum = Field<TextBox>(window, "_resultMinimumMiB");
+            var up = Field<Button>(window, "_upButton");
+            void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            void Search() => Click(Field<Button>(window, "_resultFilterButton"));
+            void WaitForRows() => PumpUntil(() => !Field<bool>(window, "_busy")
+                && Field<object?>(window, "_browseCancellation") is null);
+            string[] Paths() => table.Items.Cast<object>()
+                .Select(row => (string)row.GetType().GetProperty("Path")!.GetValue(row)!).ToArray();
+            void OpenFirst()
+            {
+                table.SelectedIndex = 0;
+                var node = (FolderScope.Core.ScanNode)table.SelectedItem.GetType().GetProperty("Node")!.GetValue(table.SelectedItem)!;
+                typeof(ScanWindow).GetMethod("ActivateRow", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .Invoke(window, new object[] { node });
+            }
+            void CheckParent(string scenario)
+            {
+                WaitForRows();
+                Check(path.Text == parent && Paths().Order().SequenceEqual(new[] { child, file }.Order()), scenario);
+            }
+
+            input.Text = Path.GetFileName(leaf);
+            Search();
+            WaitForRows();
+            Check(Paths().SequenceEqual(new[] { leaf }), "Global search finds only the nested directory");
+            OpenFirst();
+            Click(up);
+            Click(up);
+            CheckParent("Two quick Up clicks restore both the directory and the stored file");
+            Check(input.Text == Path.GetFileName(leaf), "Navigation retains the query for reuse");
+            var pager = Field<StackPanel>(window, "_filePager");
+            Check(pager.Visibility == Visibility.Collapsed && ReferenceEquals(path.Parent, pager.Parent)
+                && ReferenceEquals(path.Parent, Field<StackPanel>(window, "_folderPager").Parent),
+                "Single-page file details do not add a row, both pagers share the path bar");
+            var column = (DataGridTemplateColumn)table.Columns[0];
+            Check(column.SortMemberPath == "Name" && column.ClipboardContentBinding is System.Windows.Data.Binding { Path.Path: "Name" },
+                "The name column still sorts and copies by name");
+            var presenter = new ContentPresenter { ContentTemplate = column.CellTemplate };
+            System.Windows.Media.ImageSource Icon(int index, string kind)
+            {
+                presenter.Content = table.Items[index];
+                presenter.Measure(new Size(160, 30));
+                presenter.Arrange(new Rect(0, 0, 160, 30));
+                var icon = Visuals(presenter).OfType<Image>().Single();
+                Check(System.Windows.Automation.AutomationProperties.GetName(icon) == kind && icon.Source is not null,
+                    "Reused name cell identifies " + kind);
+                return icon.Source!;
+            }
+            var folderIcon = Icon(0, "目录");
+            var fileIcon = Icon(1, "文件");
+            Check(!ReferenceEquals(folderIcon, fileIcon) && ReferenceEquals(folderIcon, Icon(0, "目录")),
+                "A dotted folder and extensionless file have distinct icons after recycling");
+
+            OpenFirst();
+            input.Clear();
+            minimum.Text = "100";
+            Search();
+            WaitForRows();
+            Check(table.Items.Count == 0, "The global size threshold still applies to searches");
+            Click(up);
+            CheckParent("Up is independent of the global size threshold");
+
+            OpenFirst();
+            input.Text = "pending";
+            Click(up);
+            Check(!Field<DispatcherTimer>(window, "_filterDelay").IsEnabled, "Up cancels a delayed search");
+            CheckParent("A pending query does not replace the parent");
+            OpenFirst();
+            Search();
+            Click(up);
+            CheckParent("An in-flight query cannot overwrite the parent");
+            Click(up);
+            WaitForRows();
+            Check(!up.IsEnabled && Paths().SequenceEqual(new[] { parent }), "Up stops at the scan root");
+            var scope = Field<ComboBox>(window, "_resultScope");
+            var clear = Field<Button>(window, "_clearSearch");
+            Click(clear);
+            scope.SelectedIndex = 1;
+            Search();
+            WaitForRows();
+            Check(Paths().SequenceEqual(new[] { file }), "File-only search includes disk-backed files");
+            OpenFirst();
+            CheckParent("Opening a file result returns to its containing directory");
+            Check(table.SelectedItem is not null && table.SelectedItem.GetType().GetProperty("Path")!.GetValue(table.SelectedItem)!.Equals(file),
+                "The requested file is highlighted");
+            Check(Field<TreeView>(window, "_tree").SelectedItem is TreeViewItem current &&
+                (int)current.Tag == Field<int>(window, "_currentFolderId"), "Folder tree matches directory after a file jump");
+            var chat = Field<AnalysisChat>(window, "_analysisChat");
+            Check(Field<TextBlock>(chat, "_target").Text.EndsWith(file, StringComparison.Ordinal),
+                "Selected file becomes the analysis target");
+            scope.SelectedIndex = 2;
+            Search();
+            WaitForRows();
+            Check(Paths().ToHashSet().SetEquals(new[] { parent, child, leaf }), "Folder scope omits individual files");
+            Click(clear);
+            CheckParent("Clear returns to the open folder");
+            Check(!clear.IsEnabled && scope.SelectedIndex == 0 && minimum.Text.Length == 0 && input.Text.Length == 0,
+                "Clear resets the full search bar");
+            var disk = Field<MenuItem>(window, "_diskMode");
+            var memory = Field<MenuItem>(window, "_memoryMode");
+            var compact = Field<MenuItem>(window, "_compactMode");
+            foreach (var mode in new[] { disk, memory, compact, disk })
+            {
+                mode.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                Check(mode.IsChecked && new[] { disk, memory, compact }.Count(m => m.IsChecked) == 1,
+                    "Exactly one storage mode applies to the next scan");
+            }
+            var task = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            CancellationToken pending = default;
+            var conversation = new AnalysisChat((_, _, token) => { pending = token; return task.Task; });
+            var context = new object();
+            var question = Field<TextBox>(conversation, "_input");
+            var send = Field<Button>(conversation, "_send");
+            conversation.SetTarget(context, 1, parent, () => "parent");
+            Check(!send.IsEnabled, "No empty question can be sent");
+            question.Text = "parent question";
+            conversation.SetTarget(context, 2, child, () => "child");
+            Check(question.Text.Length == 0, "Unsent question stays with its target");
+            question.Text = "child question";
+            Click(send);
+            conversation.SetTarget(context, 1, parent, () => "parent");
+            Check(!pending.IsCancellationRequested && question.Text == "parent question",
+                "Navigating preserves pending replies and restores the correct question");
+            task.SetResult("**Answer**");
+            PumpUntil(() => send.IsEnabled);
+            Check(Field<StackPanel>(conversation, "_messages").Children.Count == 1,
+                "A reply remains in history after moving to a different target");
+
+            // Exercise the actual scan button with a private history folder, including fast switches.
+            void SetScanPath(string path) => typeof(ScanWindow).GetMethod("SetTargetPath", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(window, new object[] { path });
+            Task Restore(string path) => (Task)typeof(ScanWindow).GetMethod("LoadReport", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(window, new object[] { path, false })!;
+            var scan = Field<Button>(window, "_scan");
+            Field<TextBox>(window, "_detailMinimum").Text = "0";
+            SetScanPath(parent);
+            Click(scan);
+            WaitForRows();
+            var stored = ScanHistory.Recent(history).Single();
+            Check(ScanHistoryEntry.Read(stored).Target == parent && Paths().Contains(file),
+                "Scan button limits traversal to selected folder and saves the result");
+            var switching = Restore(snapshot);
+            var latest = Restore(stored);
+            PumpUntil(() => switching.IsCompleted && latest.IsCompleted);
+            Task.WhenAll(switching, latest).GetAwaiter().GetResult();
+            WaitForRows();
+            CheckParent("The latest history selection supersedes the pending load");
+            var pendingLoad = Restore(snapshot);
+            SetScanPath(child);
+            Click(scan);
+            PumpUntil(() => pendingLoad.IsCompleted && !Field<bool>(window, "_busy")
+                && Field<FolderScope.Core.ScanReport>(window, "_report").RootPath == child);
+            pendingLoad.GetAwaiter().GetResult();
+            WaitForRows();
+            Check(Paths().SequenceEqual(new[] { leaf }) && ScanHistory.Recent(history).Length == 2,
+                "A new folder scan can interrupt snapshot restoration");
+            PumpUntil(() => Field<object?>(window, "_recentCancellation") is null);
+        }
+        finally
+        {
+            window.Close();
+            SynchronizationContext.SetSynchronizationContext(oldContext);
+            foreach (var path in new[] { file, snapshot, details, details + ".index.json" }) File.Delete(path);
+            foreach (var stored in ScanHistory.Recent(history))
+            {
+                var directory = Path.GetDirectoryName(stored)!;
+                foreach (var name in new[] { "snapshot.json", "details.jsonl", "details.jsonl.index.json", ScanHistoryOverview.FileName })
+                    File.Delete(Path.Combine(directory, name));
+                Directory.Delete(directory);
+            }
+            if (Directory.Exists(history) && !Directory.EnumerateFileSystemEntries(history).Any()) Directory.Delete(history);
+            foreach (var path in new[] { leaf, child, parent, root }) Directory.Delete(path);
         }
     }
 

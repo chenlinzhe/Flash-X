@@ -25,11 +25,13 @@ internal sealed class AnalysisChat : DockPanel
     private readonly StackPanel _messages = new();
     private readonly ScrollViewer _transcript;
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, Dictionary<(int, string), List<Turn>>> _contexts = new();
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, Dictionary<(int, string), string>> _questions = new();
     private Expander? _latest;
     private readonly Func<string, IReadOnlyList<Turn>, CancellationToken, Task<string>> _analyze;
     private (object Report, int Id, string Path)? _identity;
     private Func<string>? _material;
     private CancellationTokenSource? _pending;
+    private bool _restoring;
 
     public AnalysisChat() : this((material, turns, token) => ModelSettings.Load().Analyze(material, turns, token)) { }
 
@@ -68,17 +70,53 @@ internal sealed class AnalysisChat : DockPanel
         System.Windows.Automation.AutomationProperties.SetName(_send, "发送消息");
         SetDock(_send, Dock.Right);
         composerActions.Children.Add(_send);
-        SetDock(_modelSelector, Dock.Right);
-        composerActions.Children.Add(_modelSelector);
-        composerActions.Children.Add(new TextBlock { Text = "Enter 发送 · Shift+Enter 换行", FontSize = 11,
-            Foreground = Brushes.Gray, VerticalAlignment = VerticalAlignment.Center });
+        var modelArea = new Grid { Width = 196 };
+        var configure = new Button { Content = "配置模型…", ToolTip = "打开文字模型设置" };
+        configure.Click += (_, _) =>
+        {
+            if (Window.GetWindow(this) is not Window owner) return;
+            ModelSettings.Edit(owner);
+            RefreshModels();
+        };
+        modelArea.Children.Add(_modelSelector);
+        var modelHint = new TextBlock
+        {
+            Text = "选择模型", Foreground = Brushes.SlateGray, IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 28, 0)
+        };
+        modelArea.Children.Add(modelHint);
+        modelArea.Children.Add(configure);
+        _modelSelector.Ready += () =>
+        {
+            configure.Visibility = _modelSelector.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            modelHint.Visibility = _modelSelector.SelectedIndex < 0 ? Visibility.Visible : Visibility.Collapsed;
+        };
+        SetDock(modelArea, Dock.Right);
+        composerActions.Children.Add(modelArea);
+        var keys = new TextBlock { Text = "Enter 发送 · Shift+Enter 换行", FontSize = 11,
+            Foreground = Brushes.Gray, VerticalAlignment = VerticalAlignment.Center };
+        composerActions.Children.Add(keys);
+        composerActions.SizeChanged += (_, _) =>
+        {
+            keys.Visibility = composerActions.ActualWidth < 405 ? Visibility.Collapsed : Visibility.Visible;
+            modelArea.Width = _modelSelector.Width = Math.Clamp(composerActions.ActualWidth - 52, 116, 196);
+        };
         SetDock(composerActions, Dock.Bottom);
         editor.Children.Add(composerActions);
         _input.BorderThickness = new Thickness(0);
         _input.MinHeight = 28;
         _input.Padding = new Thickness(2);
         _input.VerticalContentAlignment = VerticalAlignment.Top;
-        editor.Children.Add(_input);
+        var entry = new Grid();
+        entry.Children.Add(_input);
+        var prompt = new TextBlock
+        {
+            Text = "询问所选项目的用途和清理建议", Margin = new Thickness(3, 3, 2, 0),
+            FontSize = 12, Foreground = Brushes.SlateGray, IsHitTestVisible = false,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        entry.Children.Add(prompt);
+        editor.Children.Add(entry);
         composer.Child = editor;
         SetDock(composer, Dock.Bottom);
         Children.Add(composer);
@@ -96,6 +134,11 @@ internal sealed class AnalysisChat : DockPanel
         _modelSelector.Failure += SetStatus;
         _modelSelector.DefaultChanged += settings => SetStatus("默认模型已切换 · " + settings.EffectiveProfile.Label);
         _send.Click += async (_, _) => await SendAsync(_input.Text);
+        _input.TextChanged += (_, _) =>
+        {
+            prompt.Visibility = _input.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateButtons();
+        };
         _stop.Click += (_, _) => _pending?.Cancel();
         _input.PreviewKeyDown += async (_, e) =>
         {
@@ -111,16 +154,30 @@ internal sealed class AnalysisChat : DockPanel
     public void SetTarget(object report, int id, string path, Func<string> material)
     {
         if (_identity is { } current && ReferenceEquals(current.Report, report) && current.Id == id && current.Path == path) return;
+        if (_identity is { } old)
+        {
+            var questions = _questions.GetOrCreateValue(old.Report);
+            if (_input.Text.Length > 0) questions[(old.Id, old.Path)] = _input.Text;
+            else questions.Remove((old.Id, old.Path));
+        }
         if (_latest is not null && _pending is null) _latest.IsExpanded = false;
         _identity = (report, id, path);
         _material = material;
+        _input.Text = _questions.TryGetValue(report, out var saved) ? saved.GetValueOrDefault((id, path), "") : "";
+        _input.CaretIndex = _input.Text.Length;
         _target.Text = "当前目标 · " + (path == "shell:MyComputerFolder" ? "整个电脑" : path);
         _target.ToolTip = path;
-        if (_pending is null) SetStatus("输入问题，分析当前目标的用途和清理候选。");
+        if (_pending is null) SetStatus("");
         UpdateButtons();
     }
 
     public void RefreshModels() => _modelSelector.RefreshModels();
+
+    public void SetRestoring(bool restoring)
+    {
+        _restoring = restoring;
+        UpdateButtons();
+    }
 
     public void FocusComposer() => _input.Focus();
 
@@ -134,8 +191,8 @@ internal sealed class AnalysisChat : DockPanel
     private void UpdateButtons()
     {
         _modelSelector.IsEnabled = _pending is null;
-        _input.IsEnabled = _material is not null;
-        _send.IsEnabled = _input.IsEnabled && _pending is null;
+        _input.IsEnabled = !_restoring && _material is not null;
+        _send.IsEnabled = _input.IsEnabled && _pending is null && !string.IsNullOrWhiteSpace(_input.Text);
         _stop.Visibility = _pending is null ? Visibility.Collapsed : Visibility.Visible;
         _stop.IsEnabled = _pending is not null;
     }
@@ -144,6 +201,7 @@ internal sealed class AnalysisChat : DockPanel
     {
         _status.Text = text;
         _status.ToolTip = text;
+        _status.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private static void AddMessage(StackPanel body, string text, bool fromUser)
@@ -161,7 +219,11 @@ internal sealed class AnalysisChat : DockPanel
             var copy = new Button { Content = "复制", ToolTip = "复制回复原文", FontSize = 11,
                 MinHeight = 24, Padding = new Thickness(6, 0, 6, 0), HorizontalAlignment = HorizontalAlignment.Left,
                 Background = Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = Brushes.Gray };
-            copy.Click += (_, _) => { Clipboard.SetText(text); copy.Content = "已复制"; };
+            copy.Click += (_, _) =>
+            {
+                try { Clipboard.SetText(text); copy.Content = "已复制"; }
+                catch (System.Runtime.InteropServices.ExternalException) { copy.Content = "请重试"; }
+            };
             content.Children.Add(copy);
         }
         body.Children.Add(new Border { Child = content,
@@ -179,7 +241,7 @@ internal sealed class AnalysisChat : DockPanel
     private async Task SendAsync(string input, bool clearInput = true)
     {
         var question = input.Trim();
-        if (_identity is not { } target || question.Length == 0 || _material is null || _pending is not null) return;
+        if (_restoring || _identity is not { } target || question.Length == 0 || _material is null || _pending is not null) return;
         using var request = new CancellationTokenSource();
         _pending = request;
         UpdateButtons();
@@ -230,7 +292,7 @@ internal sealed class AnalysisChat : DockPanel
                 SetStatus(reason + " · " + path);
             }
         }
-        catch (Exception ex) when (ex is ArgumentException or FormatException or IOException or UnauthorizedAccessException
+        catch (Exception ex) when (ex is ArgumentException or FormatException or IOException or InvalidDataException or UnauthorizedAccessException
             or InvalidOperationException or HttpRequestException or JsonException or System.ComponentModel.Win32Exception)
         {
             if (ReferenceEquals(_pending, request))

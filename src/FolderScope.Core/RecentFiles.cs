@@ -54,8 +54,9 @@ public sealed class RecentFiles
             ReportOrder.Largest, Limit, null, token);
     }
 
-    public static RecentFiles Calculate(ScanReport report, CancellationToken token = default, long maximumManagedBytes = long.MaxValue)
-        => Build(report, false, token, maximumManagedBytes);
+    public static RecentFiles Calculate(ScanReport report, CancellationToken token = default, long maximumManagedBytes = long.MaxValue,
+        FileDetailStore.QueryCache? queryCache = null)
+        => Build(report, false, token, maximumManagedBytes, queryCache);
 
     public static RecentFiles Refresh(ScanReport report, CancellationToken token = default, long maximumManagedBytes = long.MaxValue)
         => Build(report, true, token, maximumManagedBytes);
@@ -115,7 +116,8 @@ public sealed class RecentFiles
         return null;
     }
 
-    private static RecentFiles Build(ScanReport report, bool refresh, CancellationToken token, long maximumManagedBytes)
+    private static RecentFiles Build(ScanReport report, bool refresh, CancellationToken token, long maximumManagedBytes,
+        FileDetailStore.QueryCache? queryCache = null)
     {
         void CheckMemory()
         {
@@ -131,7 +133,8 @@ public sealed class RecentFiles
         {
             if (report.FileDetailsPath is not string path) throw new InvalidDataException("此记录只有目录汇总，缺少创建时间明细。");
             if (report.FileDetailsStoreId is null) throw new InvalidDataException("旧版记录缺少文件明细关联标识，请重新扫描。");
-            files = FileDetailStore.ReadAllFiles(path, report.FileDetailsStoreId, token);
+            files = queryCache?.Read(report, maximumManagedBytes, token)
+                ?? FileDetailStore.ReadAllFiles(path, report.FileDetailsStoreId, token);
         }
 
         long seen = 0, bytes = 0;

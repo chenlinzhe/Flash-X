@@ -7,7 +7,11 @@ internal static class ModelCatalog
     private sealed record Provider(string Id, string Name, string BaseUrl, string ClientType, Model[] Models);
     private sealed record Model(string Id, string Name, string? ClientType);
 
-    internal static IReadOnlyList<ModelProfile> Presets()
+    private static readonly Lazy<IReadOnlyList<ModelProfile>> Catalog = new(LoadPresets);
+
+    internal static IReadOnlyList<ModelProfile> Presets() => Catalog.Value;
+
+    private static IReadOnlyList<ModelProfile> LoadPresets()
     {
         using var resource = typeof(ModelCatalog).Assembly.GetManifestResourceStream("FolderScope.ModelPresets.json")
             ?? throw new InvalidOperationException("模型预设目录未打包。");
@@ -19,7 +23,7 @@ internal static class ModelCatalog
         var position = profiles.FindLastIndex(profile => profile.ProviderId == "deepseek") + 1;
         profiles.Insert(position, new ModelProfile("codex-cli:default", "codex-cli", "本机 Codex CLI",
             "本机默认模型", "", "", "codex-cli"));
-        return profiles;
+        return profiles.AsReadOnly();
     }
 
     internal static List<ModelProfile> Merge(IEnumerable<ModelProfile> saved)

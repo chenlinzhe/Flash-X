@@ -1037,6 +1037,83 @@ internal static class AuditChecks
                 catch (InvalidDataException ex) { oversized = ex.Message.Contains("token exceeds"); }
                 Require(oversized, "Oversized token bypassed bounded preflight buffer");
             });
+            Check("snapshot node blocks preserve positions, BOM and field validation", () =>
+            {
+                var original = new DirectoryScanner().Scan(fixture);
+                var json = JsonSerializer.Serialize(original);
+                // Force entries across small read buffers without generating a large fixture.
+                var padded = json.Replace("\"Id\":", "\"Extra\":\"" + new string('x', 72000) + "\",\"Id\":");
+                var bytes = System.Text.Encoding.UTF8.GetPreamble().Concat(System.Text.Encoding.UTF8.GetBytes(padded)).ToArray();
+                using var stream = new MemoryStream(bytes);
+                var layout = SnapshotPreflight.Validate(stream, 100, default, collectBlocks: true)!;
+                var ids = new List<int>();
+                foreach (var block in layout.Blocks)
+                {
+                    var objects = System.Text.Encoding.UTF8.GetString(bytes, (int)block.Start, (int)(block.End - block.Start));
+                    var nodes = JsonSerializer.Deserialize<ScanNode[]>("[" + objects + "]")!;
+                    Require(nodes.Length == block.Count, "Invalid node block length");
+                    ids.AddRange(nodes.Select(n => n.Id));
+                }
+                Require(layout.Blocks.Count >= 2 && ids.SequenceEqual(original.Nodes.Select(n => n.Id)),
+                    "Cross-buffer node block skipped, duplicated or reordered entries");
+            });
+            Check("query reuse, cancellation and locating a file by path on a later page", () =>
+            {
+                var path = Path.Combine(scratch, "quick-queries.jsonl");
+                var report = new ScanReport { RootPath = fixture, RetainsFileNodes = false, FileDetailsPath = path };
+                report.Nodes.Add(new ScanNode { Path = fixture, Name = "parent", IsDirectory = true, TotalFiles = 7, TotalBytes = 21 });
+                using var store = new FileDetailStore(path);
+                for (var i = 0; i < 7; i++)
+                    store.Append(new ScanNode { Id = 1, ParentId = 0, Name = $"file{i}", Path = Path.Combine(fixture, $"file{i}"),
+                        TotalFiles = 1, OwnBytes = i, TotalBytes = i });
+                store.Finish(writeIndex: true);
+                var source = new ScanReport { RootPath = fixture, Nodes = report.Nodes, RetainsFileNodes = false,
+                    FileDetailsPath = path, FileDetailsStoreId = store.StoreId };
+                var cache = new FileDetailStore.QueryCache();
+                const long room = 1024L * 1024 * 1024;
+                using var stop = new CancellationTokenSource();
+                using (var it = cache.Read(source, room, stop.Token).GetEnumerator())
+                {
+                    Require(it.MoveNext(), "Expected records");
+                    stop.Cancel();
+                    try { it.MoveNext(); throw new Exception("Cancelled query continued"); }
+                    catch (OperationCanceledException) { }
+                }
+                foreach (var budget in new[] { 1L, room, room })
+                {
+                    var bytes = cache.Read(source, budget, default).Select(file => file.TotalBytes).ToArray();
+                    Require(bytes.SequenceEqual(new long[] { 0, 1, 2, 3, 4, 5, 6 }), "Incomplete cache published after interruption");
+                }
+                var target = Path.Combine(fixture, "file4");
+                var located = FileDetailStore.LocatePage(path, 0, target, 3, default, store.StoreId);
+                Require(located.Offset == 3 && located.Page.HasMore && located.Page.Files[1].Path == target,
+                    "Location used a repeated ID or started on the wrong page");
+                var last = FileDetailStore.LocatePage(path, 0, Path.Combine(fixture, "file6"), 3, default, store.StoreId);
+                Require(last.Offset == 6 && !last.Page.HasMore && last.Page.Files.Count == 1, "Final page incorrect");
+                var contents = File.ReadAllLines(path);
+                File.WriteAllLines(path, contents.Take(contents.Length - 1));
+                try { _ = cache.Read(source, room, default).ToList(); throw new Exception("Truncated detail file appeared complete"); }
+                catch (InvalidDataException) { }
+                var other = Path.Combine(scratch, "other-queries.jsonl");
+                using (var otherStore = new FileDetailStore(other)) otherStore.Flush();
+                source.FileDetailsPath = other;
+                try { _ = cache.Read(source, room, default).ToList(); throw new Exception("Replaced detail file matched cached data"); }
+                catch (InvalidDataException) { }
+            });
+            Check("cancelling AI summary export leaves no output", () =>
+            {
+                var report = new DirectoryScanner().Scan(fixture);
+                var path = Path.Combine(scratch, "stop.md");
+                using var stop = new CancellationTokenSource();
+                stop.Cancel();
+                try { AnalysisReportWriter.Write(report, path, stop.Token); throw new Exception("Cancelled export succeeded"); }
+                catch (OperationCanceledException) { }
+                Require(!File.Exists(path), "Cancelled export left a file");
+                File.WriteAllText(path, "existing");
+                try { AnalysisReportWriter.Write(report, path); throw new Exception("Output replaced"); }
+                catch (IOException) { }
+                Require(File.ReadAllText(path) == "existing", "Existing file overwritten");
+            });
             Check("malformed snapshot names and parent completeness are rejected", () =>
             {
                 var report = new DirectoryScanner().Scan(fixture);

@@ -59,7 +59,9 @@ public sealed record ScanProgress(int Entries, string Path)
     public bool AcrossDrives { get; init; }
     public string? DriveStrategy { get; init; }
 }
-public sealed record ScanPreview(string Path, string? ParentPath, string Name, long DirectBytes, bool Enumerated, bool Incomplete = false);
+// The preview consumer retains only the first few thousand items. Avoid a heap object
+// for every discovery and completion beyond the visible preview.
+public readonly record struct ScanPreview(string Path, string? ParentPath, string Name, long DirectBytes, bool Enumerated, bool Incomplete = false);
 public sealed class ScanReport
 {
     [System.Text.Json.Serialization.JsonIgnore]
@@ -193,6 +195,8 @@ public sealed class DirectoryScanner
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = false, IgnoreInaccessible = false,
+            // Keep a bounded buffer per reader and fetch more entries per Windows directory query.
+            BufferSize = OperatingSystem.IsWindows() ? 16 * 1024 : 0,
             AttributesToSkip = 0, ReturnSpecialDirectories = false
         };
         int? currentDirectoryId = null;
@@ -247,8 +251,9 @@ public sealed class DirectoryScanner
         FileSystemInfo? ReadEntry(ref FileSystemEntry entry) =>
             !entry.IsDirectory && (entry.Attributes & FileAttributes.ReparsePoint) == 0
                 && entry.Length >= 0 && entry.Length <= minimumFileBytes ? null : entry.ToFileSystemInfo();
-        FileSystemEnumerable<FileSystemInfo?>.FindTransform? transform =
-            minimumFileBytes > 0 && OperatingSystem.IsWindows() && _enumerate is null ? ReadEntry : null;
+        FileSystemEnumerable<FileSystemInfo?>.FindTransform? transform = null;
+        if (OperatingSystem.IsWindows() && _enumerate is null)
+            transform = minimumFileBytes > 0 ? ReadEntry : static (ref FileSystemEntry entry) => entry.ToFileSystemInfo();
         IEnumerable<FileSystemInfo?> Entries(DirectoryInfo folder)
         {
             if (transform is null)

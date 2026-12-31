@@ -1,5 +1,7 @@
 ﻿namespace FolderScope.Core;
 
+using System.Runtime.InteropServices;
+
 public sealed class DirectoryIndex
 {
     public Dictionary<int, List<ScanNode>> Children { get; } = [];
@@ -23,10 +25,10 @@ public sealed class DirectoryIndex
             cancellationToken.ThrowIfCancellationRequested();
             if ((++visited & 1023) == 0) CheckBudget();
             if (node.ParentId is not int parent) continue;
-            if (!index.Children.TryGetValue(parent, out var children))
-                index.Children.Add(parent, children = []);
-            children.Add(node);
-            if (node.IsDirectory) index.DirectDirectories[parent] = index.DirectDirectories.GetValueOrDefault(parent) + 1;
+            ref var children = ref CollectionsMarshal.GetValueRefOrAddDefault(index.Children, parent, out _);
+            (children ??= []).Add(node);
+            if (node.IsDirectory)
+                CollectionsMarshal.GetValueRefOrAddDefault(index.DirectDirectories, parent, out _)++;
         }
         var sortedLists = 0;
         if (sortChildren) foreach (var children in index.Children.Values)

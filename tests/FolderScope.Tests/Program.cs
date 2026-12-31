@@ -401,7 +401,25 @@ var limited = scanner.Scan(fixture, maximumNodes: 2);
 Check(limited.Nodes.Count == 2 && !limited.Complete && limited.Root.Incomplete && limited.Issues.Any(i => i.Operation == "node-limit"), "node safety limit returns marked partial result");
 var limitedCsv = Path.Combine(root, "limited.csv");
 ReportWriter.Write(limited, limitedCsv);
-Check(File.ReadAllLines(limitedCsv).Skip(1).All(line => line.EndsWith("\"False\",\"0\",\"True\",\"0\",\"0\"")), "node-limited CSV marks every row scan incomplete");
+static List<Dictionary<string, string>> ReadCsvRows(string path)
+{
+    using var parser = new Microsoft.VisualBasic.FileIO.TextFieldParser(path);
+    parser.SetDelimiters(",");
+    var names = parser.ReadFields()!;
+    var rows = new List<Dictionary<string, string>>();
+    while (!parser.EndOfData)
+    {
+        var fields = parser.ReadFields()!;
+        if (names.Length != fields.Length) throw new InvalidDataException("CSV field count mismatch.");
+        rows.Add(names.Zip(fields).ToDictionary(pair => pair.First, pair => pair.Second));
+    }
+    return rows;
+}
+var limitedRows = ReadCsvRows(limitedCsv);
+Check(limitedRows.Count == limited.Nodes.Count && limitedRows.All(row => row["ScanComplete"] == "False"
+    && row["SuppressedIssueCount"] == "0" && row["RetainsFileNodes"] == "True"
+    && row["UnlistedFileBytes"] == "0" && row["UnlistedFileCount"] == "0"),
+    "node-limited CSV marks every row scan incomplete");
 var limitedPath = Path.Combine(root, "limited.json");
 ReportWriter.Write(limited, limitedPath);
 var limitedRestored = ReportReader.Read(limitedPath);
@@ -484,11 +502,12 @@ File.WriteAllText(malformed, File.ReadAllText(json).Replace("\"ParentId\": 0", "
 var invalidParentRejected = false;
 try { ReportReader.Read(malformed); } catch (InvalidDataException) { invalidParentRejected = true; }
 Check(invalidParentRejected, "corrupt snapshot parent rejected");
-var oversized = Path.Combine(root, "oversized.json");
-using (var oversizedStream = File.Create(oversized)) oversizedStream.SetLength(128L * 1024 * 1024 + 1);
 var oversizedRejected = false;
-try { ReportReader.Read(oversized); } catch (InvalidDataException ex) { oversizedRejected = ex.Message.Contains("safety limit"); }
-Check(oversizedRejected, "oversized snapshot rejected before JSON parsing");
+var snapshotLength = new FileInfo(json).Length;
+try { ReportReader.Read(json, maximumSnapshotBytes: snapshotLength - 1); }
+catch (InvalidDataException) { oversizedRejected = true; }
+Check(oversizedRejected && ReportReader.Read(json, maximumSnapshotBytes: snapshotLength).Root.TotalBytes == 3093,
+    "Snapshot size limit rejects one byte over the budget and accepts the exact boundary");
 var badTotal = Path.Combine(root, "bad-total.json");
 File.WriteAllText(badTotal, File.ReadAllText(json).Replace("\"TotalBytes\": 3093", "\"TotalBytes\": 3094"));
 var invalidTotalRejected = false;
@@ -499,7 +518,7 @@ Check(parsed.RootElement.GetProperty("Nodes").GetArrayLength() == report.Nodes.C
 var x = XDocument.Load(xml);
 Check(x.Root!.Elements("node").Count() == report.Nodes.Count && File.ReadAllText(csv).Contains("空目录"), "XML nodes and UTF8 CSV");
 var csvLines = File.ReadAllLines(csv);
-Check(csvLines[0].EndsWith("Name,CreatedUtc,AccessedUtc,Attributes,DirectDirectories,PathLength,NameLength,ScanComplete,SuppressedIssueCount,RetainsFileNodes,UnlistedFileBytes,UnlistedFileCount") &&
+Check(csvLines[0].EndsWith("Name,CreatedUtc,AccessedUtc,Attributes,DirectDirectories,PathLength,NameLength,ScanComplete,SuppressedIssueCount,RetainsFileNodes,UnlistedFileBytes,UnlistedFileCount,SizeState,KnownLogicalBytes,IsLowerBound") &&
     csvLines.Single(line => line.Contains("\"a.bin\"")).Contains(report.Nodes.Single(n => n.Name == "a.bin").CreatedUtc!.Value.ToString("O")),
     "CSV appended metadata includes actual creation timestamp");
 var fileXml = x.Root.Elements("node").Single(n => (string?)n.Attribute("name") == "a.bin");
@@ -569,7 +588,9 @@ Check(timedProgressReport.Cancelled && !timedProgressReport.Complete && timedPro
     "elapsed-time progress callback cancellation preserves partial state");
 var compactCsv = Path.Combine(root, "compact.csv");
 ReportWriter.Write(compactMany, compactCsv);
-Check(File.ReadAllLines(compactCsv).Skip(1).Any(line => line.EndsWith("\"False\",\"500\",\"250\"")), "directory-only CSV preserves mode and direct file totals");
+Check(ReadCsvRows(compactCsv).Any(row => row["RetainsFileNodes"] == "False" && row["UnlistedFileBytes"] == "500"
+    && row["UnlistedFileCount"] == "250" && row["KnownLogicalBytes"] == "500"),
+    "directory-only CSV preserves mode and direct file totals");
 var filesOnlyFixture = Path.Combine(root, "files-only");
 Directory.CreateDirectory(filesOnlyFixture);
 File.WriteAllBytes(Path.Combine(filesOnlyFixture, "one.bin"), new byte[11]);

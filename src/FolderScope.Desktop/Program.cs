@@ -65,21 +65,34 @@ public sealed partial class ScanWindow : Window
     private readonly TextBox _path = new() { Height = 32, MinWidth = 90, Margin = new Thickness(6, 0, 0, 0), IsReadOnly = true, VerticalContentAlignment = VerticalAlignment.Center, ToolTip = "当前扫描目标；选择盘符或目录后自动更新" };
     private readonly TextBlock _summary = new() { FontSize = 13, FontWeight = FontWeights.Medium, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 7, 0, 8) };
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis, Height = 19, FontSize = 11, Foreground = Brushes.SlateGray, Margin = new Thickness(0, 9, 0, 0) };
-    private readonly TextBlock _selectedPath = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, Foreground = Brushes.SlateGray, Margin = new Thickness(0, 0, 0, 8) };
+    private readonly Button _upButton = new()
+    {
+        Content = "↑", ToolTip = "返回上一级目录", IsEnabled = false,
+        Width = 28, Height = 26, MinHeight = 0, FontSize = 16,
+        Padding = new Thickness(0), Margin = new Thickness(0, 0, 8, 0)
+    };
+    private readonly TextBlock _selectedPath = new() { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, Foreground = Brushes.SlateGray, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock _emptyList = new()
+    {
+        Text = "选择盘符或目录，点击扫描", IsHitTestVisible = false, FontSize = 12,
+        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        Foreground = Brushes.SlateGray, Margin = new Thickness(8, 30, 8, 0),
+        TextTrimming = TextTrimming.CharacterEllipsis
+    };
     private const int FolderPageSize = 10000;
     private const int TreePageSize = 2000;
-    private readonly StackPanel _folderPager = new() { Orientation = Orientation.Horizontal, Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 6) };
-    private readonly Button _folderPrevious = MakeButton("列表上一页");
-    private readonly Button _folderNext = MakeButton("列表下一页");
-    private readonly TextBlock _folderPageLabel = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+    private readonly StackPanel _folderPager = new() { Orientation = Orientation.Horizontal, Visibility = Visibility.Collapsed };
+    private readonly Button _folderPrevious = PageButton("列表上一页", "‹");
+    private readonly Button _folderNext = PageButton("列表下一页", "›");
+    private readonly TextBlock _folderPageLabel = PageLabel();
     private int _folderPageOffset;
     private CancellationTokenSource? _browseCancellation;
     private long _browseRequest;
     private int _browseOffset;
     private readonly StackPanel _filePager = new() { Orientation = Orientation.Horizontal, Visibility = Visibility.Collapsed };
-    private readonly Button _filePrevious = MakeButton("文件上一页");
-    private readonly Button _fileNext = MakeButton("文件下一页");
-    private readonly TextBlock _filePageLabel = new() { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, MaxWidth = 650 };
+    private readonly Button _filePrevious = PageButton("文件上一页", "‹");
+    private readonly Button _fileNext = PageButton("文件下一页", "›");
+    private readonly TextBlock _filePageLabel = PageLabel();
     private readonly TreeView _tree = new();
     private readonly TextBlock _historyLabel = new() { Text = "暂无扫描记录", TextTrimming = TextTrimming.CharacterEllipsis,
         FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
@@ -92,8 +105,19 @@ public sealed partial class ScanWindow : Window
     private (string Path, long Length, DateTime WriteUtc)? _loadedSnapshot;
     private bool _selectingTreeContext;
     private readonly DataGrid _table = new() { AutoGenerateColumns = false, EnableRowVirtualization = true, EnableColumnVirtualization = true, IsReadOnly = true, CanUserAddRows = false, CanUserDeleteRows = false, SelectionMode = DataGridSelectionMode.Single };
-    private readonly DataGridTextColumn _allocatedColumn = new() { Header = "占用空间（去重累计）", MinWidth = 150, Binding = new Binding("Allocated"), SortMemberPath = "Node.TotalAllocatedBytes", Width = DataGridLength.Auto };
+    private readonly DataGridTextColumn _allocatedColumn = new()
+    {
+        Header = "占用空间（去重累计）", Width = 160, MinWidth = 110,
+        Binding = new Binding(nameof(NodeRow.Allocated)), SortMemberPath = "Node.TotalAllocatedBytes",
+        Visibility = Visibility.Collapsed
+    };
+    private readonly DataGridTextColumn _locationColumn = new()
+    {
+        Header = "所在目录", Width = 210, MinWidth = 110, Binding = new Binding(nameof(NodeRow.Location)),
+        SortMemberPath = nameof(NodeRow.Location), Visibility = Visibility.Collapsed
+    };
     private readonly Button _scan = MakeButton("扫描");
+    private readonly Button _browseButton = MakeButton("选目录");
     private readonly Button _cancel = MakeButton("停止");
     private readonly Button _export = MakeButton("导出报告");
     private ScanReport? _report;
@@ -102,15 +126,15 @@ public sealed partial class ScanWindow : Window
     private CancellationTokenSource? _cancellation;
     private bool _busy;
     private int _memoryBudgetGiB = 8;
-    private bool _retainFileNodes = true;
+    private readonly MenuItem _memoryMode = new() { Header = "内存明细", IsCheckable = true, ToolTip = "把文件与目录一起保留在内存中，适合较小的扫描范围" };
     private bool _measureAllocatedSpace;
-    private readonly MenuItem _diskMode = new() { Header = "文件明细落盘（下次扫描）", IsCheckable = true, IsChecked = true };
+    private readonly MenuItem _diskMode = new() { Header = "磁盘明细（推荐）", IsCheckable = true, IsChecked = true, ToolTip = "按需载入文件，支持全局筛选和近 7 天新增" };
     private string? _fileDetailsPath;
     private int _detailPageOffset;
     private int _detailPageFolder = -1;
     private bool _detailHasMore;
     private ScanReport? _fileDetailsReport;
-    private readonly MenuItem _compactMode = new() { Header = "低内存目录汇总（下次扫描，不保留文件明细）", IsCheckable = true };
+    private readonly MenuItem _compactMode = new() { Header = "仅目录汇总", IsCheckable = true, ToolTip = "只保留目录统计，节省内存和磁盘空间，无法查询单个文件或统计近 7 天新增" };
     private int _currentFolderId;
     private readonly SizeChart _chart = new();
     private long _chartRequest;
@@ -120,19 +144,11 @@ public sealed partial class ScanWindow : Window
     private readonly Grid _details = new();
     private readonly RowDefinition _chartRow = new() { Height = new GridLength(220), MinHeight = 140 };
     private readonly RowDefinition _chartSplitterRow = new() { Height = new GridLength(6) };
-    private Func<ScanNode, bool> _sizeFilter = _ => true, _baseFilter = _ => true;
-    private string _quickSearchText = "";
-    private Func<ScanNode, bool> _nameFilter
-    {
-        get
-        {
-            var size = _sizeFilter; var name = _baseFilter; var query = _quickSearchText;
-            return node => size(node) && name(node) && (query.Length == 0 || node.Path.Contains(query, StringComparison.OrdinalIgnoreCase));
-        }
-        set => _baseFilter = value;
-    }
+    // Only explicit list filters persist when browsing into or out of search results.
+    private Func<ScanNode, bool> _nameFilter = _ => true;
+    private bool _runningListQuery;
+    private bool CanBrowseFolders => !_busy || _runningListQuery;
     private readonly TextBox _searchInput = new() { Height = 32, Width = 224, Margin = new Thickness(8, 0, 0, 0), ToolTip = "按名称或路径筛选整份扫描结果" };
-    private Button? _resultFilterButton;
     private readonly TextBox _resultMinimumMiB = new() { Height = 32, Width = 62, HorizontalContentAlignment = HorizontalAlignment.Center, Margin = new Thickness(8, 0, 7, 0), ToolTip = "筛选整份扫描中严格大于此 MiB 值的项目；留空取消大小筛选" };
     private string _filterDescription = "";
     private bool _filterExclude;
@@ -142,7 +158,7 @@ public sealed partial class ScanWindow : Window
 
     public ScanWindow(string? initialPath, string? snapshotPath = null)
     {
-        Title = "Flash-X v2026.12.26.5 · 磁盘空间分析";
+        Title = "Flash-X v2026.12.31.1 · 磁盘空间分析";
         var area = SystemParameters.WorkArea;
         MinWidth = Math.Min(800, area.Width * 0.96);
         MinHeight = Math.Min(530, area.Height * 0.96);
@@ -199,20 +215,6 @@ public sealed partial class ScanWindow : Window
         foreach (var driveName in driveNames) drives.Items.Add(driveName);
         drives.SelectedIndex = 0;
         _path.Text = ComputerScanner.SelectionName;
-        void SetTargetPath(string target)
-        {
-            if (string.IsNullOrWhiteSpace(target)) target = ComputerScanner.SelectionName;
-            if (string.Equals(target, ComputerScanner.SelectionName, StringComparison.OrdinalIgnoreCase))
-            {
-                if (drives.SelectedIndex != 0) drives.SelectedIndex = 0;
-                _scanTarget = _path.Text = ComputerScanner.SelectionName;
-                return;
-            }
-            var matchingDrive = driveNames.FirstOrDefault(name => target.StartsWith(name, StringComparison.OrdinalIgnoreCase));
-            if (matchingDrive is not null && !string.Equals(drives.SelectedItem as string, matchingDrive, StringComparison.OrdinalIgnoreCase))
-                drives.SelectedItem = matchingDrive;
-            _scanTarget = _path.Text = target;
-        }
         drives.SelectionChanged += (_, _) =>
         {
             if (drives.SelectedItem is string selected && selected != ComputerScanner.SelectionName) _scanTarget = _path.Text = selected;
@@ -221,11 +223,15 @@ public sealed partial class ScanWindow : Window
         var scanBar = new DockPanel { Height = 28, Margin = new Thickness(0, 0, 0, 5) };
         void AddRight(FrameworkElement item) { DockPanel.SetDock(item, Dock.Right); scanBar.Children.Add(item); }
         DockPanel.SetDock(drives, Dock.Left); scanBar.Children.Add(drives);
-        var browse = MakeButton("选目录");
+        var browse = _browseButton;
         browse.Click += (_, _) =>
         {
             var selected = drives.SelectedItem as string;
-            var picker = new OpenFolderDialog { Title = "选择扫描目录", InitialDirectory = selected is null or "整个电脑" ? null : selected };
+            var picker = new OpenFolderDialog
+            {
+                Title = "选择扫描目录",
+                InitialDirectory = selected is null or "整个电脑" ? null : _scanTarget
+            };
             if (picker.ShowDialog(this) == true) SetTargetPath(picker.FolderName);
         };
         DockPanel.SetDock(browse, Dock.Left); scanBar.Children.Add(browse);
@@ -237,49 +243,7 @@ public sealed partial class ScanWindow : Window
         _export.ToolTip = "导出 AI 分析摘要（包含最大目录、最大文件及异常说明），或保存 JSON/CSV/XML 扫描统计。";
         scanBar.Children.Add(_path);
         top.Children.Add(scanBar);
-        var search = new StackPanel { Orientation = Orientation.Horizontal };
-        search.Children.Add(new TextBlock { Text = "名称", VerticalAlignment = VerticalAlignment.Center });
-        search.Children.Add(_searchInput);
-        search.Children.Add(new TextBlock { Text = "结果大于", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) });
-        search.Children.Add(_resultMinimumMiB);
-        search.Children.Add(new TextBlock { Text = "MiB", VerticalAlignment = VerticalAlignment.Center });
-        var searchButton = MakeButton("筛选");
-        var filterDelay = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
-        async Task ApplyResultFilters()
-        {
-            if (_busy)
-            {
-                filterDelay.Start();
-                _status.Text = "正在处理数据，完成后自动筛选。";
-                return;
-            }
-            if (_report is null) return;
-            filterDelay.Stop();
-            _quickSearchText = _searchInput.Text.Trim();
-            if (!string.IsNullOrWhiteSpace(_resultMinimumMiB.Text))
-            {
-                if (!long.TryParse(_resultMinimumMiB.Text.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var minimum)
-                    || minimum < 0 || minimum > long.MaxValue / 1048576)
-                { _status.Text = "大小请输入非负整数 MiB。"; return; }
-                var minimumBytes = minimum * 1048576;
-                _sizeFilter = node => (NodeSizeStatus.Get(node) is NodeSizeState.Known or NodeSizeState.Partial) && node.TotalBytes > minimumBytes;
-            }
-            else _sizeFilter = _ => true;
-            if (_quickSearchText.Length == 0 && string.IsNullOrWhiteSpace(_resultMinimumMiB.Text))
-            { SelectFolder(_currentFolderId); _status.Text = "已清除结果筛选"; return; }
-            await ShowReport("全局大小筛选");
-        }
-        search.Children.Add(searchButton);
-        searchButton.Content = "筛选全部结果";
-        searchButton.Click += async (_, _) => await ApplyResultFilters();
-        _searchInput.KeyDown += async (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; await ApplyResultFilters(); } };
-        _resultMinimumMiB.KeyDown += async (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; await ApplyResultFilters(); } };
-        filterDelay.Tick += async (_, _) => { if (_busy) return; filterDelay.Stop(); await ApplyResultFilters(); };
-        _searchInput.TextChanged += (_, _) => { filterDelay.Stop(); filterDelay.Start(); };
-        _resultMinimumMiB.TextChanged += (_, _) => { filterDelay.Stop(); filterDelay.Start(); };
-        Closed += (_, _) => filterDelay.Stop();
-        searchButton.IsEnabled = _report is not null;
-        _resultFilterButton = searchButton;
+        var search = BuildSearchBar();
         var filterRow = new DockPanel();
         var historyButton = _historySelector;
         var historyContent = new DockPanel();
@@ -293,23 +257,11 @@ public sealed partial class ScanWindow : Window
         historyButton.SetResourceReference(StyleProperty, "HistoryMenuButton");
         historyButton.Click += (_, _) =>
         {
-            if (_busy) { _status.Text = "当前操作完成后可切换扫描记录。"; return; }
+            if (_busy && _interruptible is null) { _status.Text = "当前操作完成后可切换扫描记录。"; return; }
             var menu = new ContextMenu { PlacementTarget = historyButton, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
-            try
-            {
-                foreach (var snapshot in ScanHistory.Recent())
-                {
-                    var record = ScanHistoryEntry.Read(snapshot);
-                    var entry = new MenuItem { Header = record.Label, ToolTip = record.Target, IsCheckable = true, IsChecked = record.FinishedUtc == _historyFinishedUtc };
-                    entry.Click += async (_, _) => await LoadReport(record.Path);
-                    menu.Items.Add(entry);
-                }
-                if (menu.Items.Count == 0) menu.Items.Add(new MenuItem { Header = "暂无扫描记录", IsEnabled = false });
-                historyButton.ContextMenu = menu;
-                menu.IsOpen = true;
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
-            { _status.Text = "扫描记录未读取：" + ex.Message; }
+            FillHistoryMenu(menu);
+            historyButton.ContextMenu = menu;
+            menu.IsOpen = true;
         };
         DockPanel.SetDock(search, Dock.Left);
         filterRow.Children.Add(search);
@@ -317,7 +269,7 @@ public sealed partial class ScanWindow : Window
         _recentButton.Click += (_, _) => ShowRecentFiles();
         filterRow.Children.Add(_recentButton);
         filterRow.SizeChanged += (_, _) =>
-            _searchInput.Width = Math.Clamp(filterRow.ActualWidth - 590, 110, 224);
+            _searchInput.Width = Math.Clamp(filterRow.ActualWidth - 670, 90, 260);
         filterRow.Height = 28;
         top.Children.Add(filterRow);
         // Compact only the main command rows; preserve settings and chat control sizes.
@@ -332,7 +284,10 @@ public sealed partial class ScanWindow : Window
         footer.Children.Add(_status);
         _status.Cursor = System.Windows.Input.Cursors.Hand;
         _status.MouseLeftButtonUp += (_, _) => ShowIssues();
-        _status.ToolTip = "点击查看当前扫描的问题明细";
+        _status.SetBinding(ToolTipProperty, new Binding(nameof(TextBlock.Text))
+        {
+            Source = _status, StringFormat = "{0}\n点击查看扫描问题明细"
+        });
         footer.Children.Add(_progress);
         outer.Children.Add(footer);
         var body = new Grid();
@@ -363,7 +318,7 @@ public sealed partial class ScanWindow : Window
         var right = new Grid { Margin = new Thickness(6, 0, 0, 0) };
         right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(3, GridUnitType.Star), MinHeight = 100 });
         right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(8) });
-        right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(2, GridUnitType.Star), MinHeight = 125 });
+        right.RowDefinitions.Add(new RowDefinition { Height = new GridLength(2, GridUnitType.Star), MinHeight = 153 });
         Grid.SetColumn(right, 2);
         body.Children.Add(right);
         var chatSplitter = new GridSplitter { Height = 8, HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -381,21 +336,30 @@ public sealed partial class ScanWindow : Window
         ScrollViewer.SetVerticalScrollBarVisibility(_table, ScrollBarVisibility.Auto);
         ScrollViewer.SetHorizontalScrollBarVisibility(_table, ScrollBarVisibility.Auto);
         details.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        details.RowDefinitions.Add(new RowDefinition());
+        details.RowDefinitions.Add(new RowDefinition { MinHeight = 66 });
         details.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         details.RowDefinitions.Add(_chartSplitterRow); details.RowDefinitions.Add(_chartRow);
         _summary.SetBinding(ToolTipProperty, new Binding("Text") { Source = _summary });
-        var selectionPanel = new StackPanel();
-        selectionPanel.Children.Add(_selectedPath);
+        // Adding file details asynchronously must not move the table under the pointer.
+        var pathRow = new DockPanel { Height = 26, Margin = new Thickness(0, 0, 0, 5) };
+        System.Windows.Automation.AutomationProperties.SetName(_upButton, "返回上一级目录");
+        _upButton.Click += (_, _) => NavigateUp();
+        DockPanel.SetDock(_upButton, Dock.Left);
+        pathRow.Children.Add(_upButton);
         _folderPrevious.Click += (_, _) => SelectFolder(_currentFolderId, Math.Max(0, _folderPageOffset - FolderPageSize));
         _folderNext.Click += (_, _) => SelectFolder(_currentFolderId, _folderPageOffset + FolderPageSize);
-        _folderPager.Children.Add(_folderPrevious); _folderPager.Children.Add(_folderNext); _folderPager.Children.Add(_folderPageLabel);
-        selectionPanel.Children.Add(_folderPager);
+        _folderPager.Children.Add(_folderPrevious); _folderPager.Children.Add(_folderPageLabel); _folderPager.Children.Add(_folderNext);
         _filePrevious.Click += (_, _) => BeginFolderFiles(Math.Max(0, _browseOffset - 1000));
         _fileNext.Click += (_, _) => BeginFolderFiles(_browseOffset + 1000);
-        _filePager.Children.Add(_filePrevious); _filePager.Children.Add(_fileNext); _filePager.Children.Add(_filePageLabel);
-        selectionPanel.Children.Add(_filePager);
-        details.Children.Add(selectionPanel);
+        _filePager.Children.Add(_filePrevious); _filePager.Children.Add(_filePageLabel); _filePager.Children.Add(_fileNext);
+        foreach (var pager in new[] { _filePager, _folderPager })
+        {
+            pager.Margin = new Thickness(6, 0, 0, 0);
+            DockPanel.SetDock(pager, Dock.Right);
+            pathRow.Children.Add(pager);
+        }
+        pathRow.Children.Add(_selectedPath);
+        details.Children.Add(pathRow);
         var chartPanel = new DockPanel(); Grid.SetRow(chartPanel, 4);
         var chartModes = new StackPanel { Orientation = Orientation.Horizontal }; DockPanel.SetDock(chartModes, Dock.Top);
         foreach (var mode in new[] { "饼图", "柱图" })
@@ -408,11 +372,20 @@ public sealed partial class ScanWindow : Window
         var chartSplitter = new GridSplitter { Height = 5, HorizontalAlignment = HorizontalAlignment.Stretch, VerticalAlignment = VerticalAlignment.Stretch, ResizeDirection = GridResizeDirection.Rows, ResizeBehavior = GridResizeBehavior.PreviousAndNext };
         Grid.SetRow(chartSplitter, 3); details.Children.Add(chartSplitter);
         details.Children.Add(chartPanel); Grid.SetRow(_table, 1); details.Children.Add(_table);
-        _chart.Selected += node => { if (node.IsDirectory) SelectFolder(node.Id); else _status.Text = node.Path; };
+        var emptyStyle = new Style(typeof(TextBlock));
+        emptyStyle.Triggers.Add(new DataTrigger
+        {
+            Binding = new Binding(nameof(ItemsControl.HasItems)) { Source = _table },
+            Value = true, Setters = { new Setter(VisibilityProperty, Visibility.Collapsed) }
+        });
+        _emptyList.Style = emptyStyle;
+        Grid.SetRow(_emptyList, 1);
+        details.Children.Add(_emptyList);
+        _chart.Selected += node => { if (node.IsDirectory) OpenFolder(node.Id); else _status.Text = node.Path; };
         // First render the interactive controls. Measure the virtualized grid and chat after input.
         outer.Children.Add(body);
         Content = outer;
-        if (string.IsNullOrWhiteSpace(initialPath) && string.IsNullOrWhiteSpace(snapshotPath))
+        if (string.IsNullOrWhiteSpace(initialPath))
         {
             body.Visibility = Visibility.Collapsed;
             ContentRendered += RevealBody;
@@ -423,40 +396,48 @@ public sealed partial class ScanWindow : Window
                 if (IsLoaded) body.Visibility = Visibility.Visible;
             }
         }
-        foreach (var (title, member) in new[] { ("名称", "Name"), ("大小", "Size") })
-            _table.Columns.Add(new DataGridTextColumn { Header = title, MinWidth = title == "名称" ? 120 : 80, Binding = new Binding(member), SortMemberPath = member == "Size" ? "SizeValue" : member, Width = title == "名称" ? new DataGridLength(1, DataGridLengthUnitType.Star) : DataGridLength.Auto });
+        _table.Columns.Add(new DataGridTemplateColumn
+        {
+            Header = "名称", MinWidth = 115, Width = 186,
+            CellTemplate = (DataTemplate)FindResource("EntryName"), SortMemberPath = nameof(NodeRow.Name),
+            ClipboardContentBinding = new Binding(nameof(NodeRow.Name))
+        });
+        _table.Columns.Add(new DataGridTextColumn { Header = "大小", MinWidth = 85, Binding = new Binding("Size"), SortMemberPath = "SizeValue", Width = 136 });
+        _table.Columns.Add(_locationColumn);
         _table.Columns.Add(_recentColumn);
         _table.Columns.Add(_allocatedColumn);
-        var percentFactory = new FrameworkElementFactory(typeof(Grid));
-        var percentBar = new FrameworkElementFactory(typeof(ProgressBar));
-        percentBar.SetValue(ProgressBar.MinimumProperty, 0d);
-        percentBar.SetValue(ProgressBar.MaximumProperty, 100d);
-        percentBar.SetValue(ProgressBar.HeightProperty, 16d);
-        percentBar.SetValue(ProgressBar.ForegroundProperty, new SolidColorBrush(Color.FromRgb(173, 224, 195)));
-        percentBar.SetValue(ProgressBar.BackgroundProperty, new SolidColorBrush(Color.FromRgb(237, 247, 241)));
-        percentBar.SetValue(ProgressBar.BorderThicknessProperty, new Thickness(0));
-        percentBar.SetBinding(ProgressBar.ValueProperty, new Binding("PercentValue") { Mode = BindingMode.OneWay, TargetNullValue = 0d });
-        percentBar.SetBinding(UIElement.VisibilityProperty, new Binding("HasPercent") { Converter = new BooleanToVisibilityConverter() });
-        percentFactory.AppendChild(percentBar);
-        var percentText = new FrameworkElementFactory(typeof(TextBlock));
-        percentText.SetValue(TextBlock.VerticalAlignmentProperty, VerticalAlignment.Center);
-        percentText.SetValue(TextBlock.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        percentText.SetValue(TextBlock.MarginProperty, new Thickness(4, 0, 0, 0));
-        percentText.SetBinding(TextBlock.TextProperty, new Binding("Percent"));
-        percentFactory.AppendChild(percentText);
-        var percentTemplate = new DataTemplate { VisualTree = percentFactory };
-        _table.Columns.Add(new DataGridTemplateColumn { Header = "百分比", MinWidth = 115, SortMemberPath = "PercentValue", CellTemplate = percentTemplate, Width = DataGridLength.Auto });
-        foreach (var (title, member) in new[] { ("文件数", "Files"), ("直接目录数", "DirectDirectories"), ("累计子目录数", "Directories"), ("创建时间", "Created"), ("修改时间", "Modified"), ("访问时间", "Accessed"), ("属性", "Attributes"), ("状态", "State"), ("完整路径", "Path"), ("路径长度", "PathLength"), ("名称长度", "NameLength") })
-            _table.Columns.Add(new DataGridTextColumn { Header = title, MinWidth = title is "完整路径" ? 250 : title.EndsWith("时间") ? 150 : title == "名称" ? 120 : 80, Binding = new Binding(member), SortMemberPath = member switch { "Created" => "Node.CreatedUtc", "Modified" => "Node.ModifiedUtc", "Accessed" => "Node.AccessedUtc", _ => member }, Width = title == "名称" ? new DataGridLength(1, DataGridLengthUnitType.Star) : DataGridLength.Auto });
-        _scan.Click += async (_, _) => await StartScan();
-        _cancel.Click += (_, _) =>
+        _table.Columns.Add(new DataGridTemplateColumn
         {
-            if (_cancellation is not { IsCancellationRequested: false } active) return;
-            _cancel.IsEnabled = false;
-            _status.Text = "已请求停止，等待当前操作结束…";
-            _status.ToolTip = _status.Text;
-            active.Cancel();
-        };
+            Header = "百分比", MinWidth = 110, Width = 126, SortMemberPath = "PercentValue",
+            CellTemplate = (DataTemplate)FindResource("SizeShare"), ClipboardContentBinding = new Binding("Percent")
+        });
+        foreach (var (title, member, width) in new[]
+        {
+            ("文件数", "Files", 86), ("直接目录数", "DirectDirectories", 94), ("累计子目录数", "Directories", 105),
+            ("创建时间", "Created", 155), ("修改时间", "Modified", 155), ("访问时间", "Accessed", 155),
+            ("属性", "Attributes", 65), ("状态", "State", 180), ("完整路径", "Path", 360),
+            ("路径长度", "PathLength", 88), ("名称长度", "NameLength", 88)
+        })
+        {
+            var sortBy = member switch
+            {
+                "Created" => "Node.CreatedUtc", "Modified" => "Node.ModifiedUtc",
+                "Accessed" => "Node.AccessedUtc", _ => member
+            };
+            _table.Columns.Add(new DataGridTextColumn
+            {
+                Header = title, Width = width, MinWidth = 55, Binding = new Binding(member), SortMemberPath = sortBy
+            });
+        }
+        var cellText = new Style(typeof(TextBlock), DataGridTextColumn.DefaultElementStyle);
+        cellText.Setters.Add(new Setter(VerticalAlignmentProperty, VerticalAlignment.Center));
+        cellText.Setters.Add(new Setter(MarginProperty, new Thickness(9, 0, 6, 0)));
+        cellText.Setters.Add(new Setter(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis));
+        cellText.Setters.Add(new Setter(ToolTipProperty, new Binding("Text") { RelativeSource = RelativeSource.Self }));
+        foreach (var column in _table.Columns.OfType<DataGridTextColumn>()) column.ElementStyle = cellText;
+        _table.FrozenColumnCount = 1;
+        _scan.Click += async (_, _) => await StartScan();
+        _cancel.Click += (_, _) => RequestStop();
         _export.Click += async (_, _) => await ExportReport();
         _tree.RequestBringIntoView += (_, e) => { if (_selectingTreeContext) e.Handled = true; };
         _tree.SelectedItemChanged += (_, e) =>
@@ -467,25 +448,20 @@ public sealed partial class ScanWindow : Window
             else SelectFolder(id);
         };
         VirtualizingStackPanel.SetVirtualizationMode(_table, VirtualizationMode.Recycling);
-        _table.MouseDoubleClick += (_, _) =>
+        VirtualizingPanel.SetCacheLength(_table, new VirtualizationCacheLength(0));
+        VirtualizingPanel.SetCacheLength(_tree, new VirtualizationCacheLength(0.25));
+        ConfigureNavigation();
+        Closing += (_, _) =>
         {
-            if (_table.SelectedItem is NodeRow row && row.Node.IsDirectory) SelectFolder(row.Node.Id);
+            _closing = true;
+            ++_switchRequest;
+            _recentCancellation?.Cancel();
+            _analysisChat.Cancel();
+            CancelFolderBrowse();
+            _cancellation?.Cancel();
+            _chartCancellation?.Cancel();
+            ++_chartRequest;
         };
-        var directoryMenu = new ContextMenu();
-        var openDirectory = new MenuItem { Header = "在资源管理器中打开" };
-        directoryMenu.Items.Add(openDirectory); _table.ContextMenu = directoryMenu;
-        ScanNode? contextDirectory = null;
-        _table.ContextMenuOpening += (_, e) =>
-        {
-            var row = ItemsControl.ContainerFromElement(_table, e.OriginalSource as DependencyObject) as DataGridRow;
-            var candidate = row?.Item as NodeRow;
-            contextDirectory = candidate?.Node;
-            if (contextDirectory is null) { e.Handled = true; return; }
-            row!.IsSelected = true;
-        };
-        openDirectory.Click += (_, _) => { if (contextDirectory is not null) OpenInExplorer(contextDirectory.Path); };
-        AddAnalysisActions(directoryMenu, () => contextDirectory);
-        Closing += (_, _) => { _recentCancellation?.Cancel(); _analysisChat.Cancel(); CancelFolderBrowse(); _cancellation?.Cancel(); _chartCancellation?.Cancel(); ++_chartRequest; };
         _cancel.IsEnabled = _export.IsEnabled = false;
         _summary.Text = "选择目录后开始扫描";
         try
@@ -497,7 +473,9 @@ public sealed partial class ScanWindow : Window
                 Height = Math.Min(settings.Height, area.Height * 0.96);
             }
             _memoryBudgetGiB = settings.MemoryBudgetGiB;
-            _retainFileNodes = settings.RetainFileNodes; _compactMode.IsChecked = !_retainFileNodes;
+            SetStorageMode(settings.StoreDetailsOnDisk ? _diskMode : settings.RetainFileNodes ? _memoryMode : _compactMode);
+            _detailMinimum.Text = settings.MinimumMiB.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            _measureAllocatedSpace = settings.MeasureAllocatedSpace;
             SetTargetPath(settings.LastPath); _chart.Bars = settings.Bars;
             _nameFilter = NameFilter.Create(settings.NameMasks, settings.Exclude);
             _filterDescription = settings.NameMasks; _filterExclude = settings.Exclude;
@@ -507,12 +485,17 @@ public sealed partial class ScanWindow : Window
                 _nameFilter = NodeFilter.Create(advanced); _advancedFilter = advanced;
                 _filterDescription = DescribeFilter(advanced);
             }
-            // Show folder proportions in the table by default; chart remains optional in View.
-            SetChartVisible(false);
+            SetChartVisible(settings.ShowChart);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
         { _status.Text = "设置未恢复：" + ex.Message; }
-        if (!string.IsNullOrWhiteSpace(snapshotPath)) Loaded += async (_, _) => await LoadReport(snapshotPath);
+        if (!string.IsNullOrWhiteSpace(snapshotPath)) ContentRendered += OpenSnapshot;
+        async void OpenSnapshot(object? sender, EventArgs e)
+        {
+            ContentRendered -= OpenSnapshot;
+            await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
+            if (IsLoaded && !_busy && _report is null) await LoadReport(snapshotPath);
+        }
         if (!string.IsNullOrWhiteSpace(initialPath)) { SetTargetPath(initialPath); Loaded += async (_, _) => await StartScan(); }
         else if (string.IsNullOrWhiteSpace(snapshotPath)) ContentRendered += RestoreLatest;
         async void RestoreLatest(object? sender, EventArgs e)
@@ -522,14 +505,14 @@ public sealed partial class ScanWindow : Window
             {
                 await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
                 if (!IsLoaded || _busy || _report is not null) return;
-                var latest = await Task.Run(() => ScanHistory.Recent().FirstOrDefault());
+                var latest = await Task.Run(() => ScanHistory.Recent(HistoryDirectory).FirstOrDefault());
                 if (!IsLoaded || _busy || _report is not null) return;
                 if (latest is not null)
                 {
-                    searchButton.IsEnabled = true;
-                    if (_searchInput.Text.Length > 0 || _resultMinimumMiB.Text.Length > 0) filterDelay.Start();
+                    _resultFilterButton.IsEnabled = true;
+                    if (HasSearch) _filterDelay.Start();
                     try { await LoadReport(latest, automatic: true); }
-                    finally { searchButton.IsEnabled = _report is not null; }
+                    finally { _resultFilterButton.IsEnabled = _report is not null; }
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -537,15 +520,36 @@ public sealed partial class ScanWindow : Window
         }
     }
 
+    private void SetTargetPath(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target) || target == ComputerScanner.SelectionName)
+        {
+            _scanScope.SelectedIndex = 0;
+            _scanTarget = _path.Text = ComputerScanner.SelectionName;
+            return;
+        }
+        var root = Path.GetPathRoot(target);
+        var matchingDrive = _scanScope.Items.OfType<string>().FirstOrDefault(name =>
+            string.Equals(name, root, StringComparison.OrdinalIgnoreCase));
+        if (matchingDrive is null)
+        {
+            matchingDrive = string.IsNullOrEmpty(root) ? target : root;
+            if (!_scanScope.Items.Contains(matchingDrive)) _scanScope.Items.Add(matchingDrive);
+        }
+        _scanScope.SelectedItem = matchingDrive;
+        _scanTarget = _path.Text = target;
+    }
+
     private readonly TextBox _detailMinimum = new() { Height = 32, Text = "1", Width = 54, HorizontalContentAlignment = HorizontalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, ToolTip = "启动扫描前设置。只累计并记录严格大于此大小的文件，仍会遍历目录。输入 0 包含全部文件。" };
     private async Task StartScan()
     {
-        if (_busy) return;
+        if (_busy && _interruptible is null) return;
         long minimumMiB = 0;
         if (!long.TryParse(_detailMinimum.Text.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out minimumMiB)
             || minimumMiB < 0 || minimumMiB > long.MaxValue / 1048576)
         { _status.Text = "请输入快速估算门槛的非负整数 MiB；默认 1。"; return; }
         if (ResponsivenessWatchdog.FailureReason is string protectionFailure) { ReportProtectionFailure(protectionFailure); return; }
+        if (!await ReadyForNewResult()) return;
         var elapsed = Stopwatch.StartNew();
         var interruptedRecent = _recentCancellation is not null ? _report : null;
         _recentCancellation?.Cancel();
@@ -553,7 +557,7 @@ public sealed partial class ScanWindow : Window
         string? diskPath = null;
         _busy = true; _scan.IsEnabled = false; _export.IsEnabled = false; _cancel.IsEnabled = true;
         _cancellation = new CancellationTokenSource();
-        _detailMinimum.IsEnabled = false;
+        _detailMinimum.IsEnabled = _scanScope.IsEnabled = _browseButton.IsEnabled = false;
         var scanMode = minimumMiB == 0 ? "统计全部文件" : $"只统计 > {minimumMiB:N0} MiB 的文件";
         _summary.Text = $"扫描中 · {scanMode}" + (_report is null ? "" : " · 右侧暂保留上次结果");
         _status.Text = "正在读取目录和文件元数据";
@@ -570,7 +574,6 @@ public sealed partial class ScanWindow : Window
             if (p.DriveStrategy is not null)
                 _summary.Text = $"扫描中 · {scanMode} · {p.DriveStrategy}" + (_report is null ? "" : " · 右侧暂保留上次结果");
             _status.Text = $"{elapsed.Elapsed.TotalSeconds:N0} 秒 · {scope}已遍历 {p.Entries:N0} 项 · 计入 {p.IncludedFiles:N0} 个文件{excluded} · {p.Path}";
-            _status.ToolTip = p.Path + "\n点击查看已完成扫描的问题明细";
         });
         try
         {
@@ -578,16 +581,13 @@ public sealed partial class ScanWindow : Window
             var wholeComputer = string.Equals(path.Trim(), ComputerScanner.SelectionName, StringComparison.OrdinalIgnoreCase);
             if (_diskMode.IsChecked)
             {
-                var userCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FolderScope", "scan-cache");
+                var userCache = HistoryDirectory is null
+                    ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FolderScope", "scan-cache")
+                    : Path.GetDirectoryName(HistoryDirectory)!;
                 var temporaryCache = Path.Combine(Path.GetTempPath(), "FolderScope", "scan-cache");
-                var candidates = wholeComputer
-                    ? new[] { userCache, temporaryCache, Path.Combine(AppContext.BaseDirectory, "scan-cache") }
-                    : new[]
-                {
-                    Path.Combine(AppContext.BaseDirectory, "scan-cache"),
-                    userCache,
-                    temporaryCache
-                };
+                // Prefer the history volume so saving details normally needs only a rename.
+                // For a single target the check below also keeps the cache outside that target.
+                var candidates = new[] { userCache, Path.Combine(AppContext.BaseDirectory, "scan-cache"), temporaryCache };
                 string? cacheFailure = null;
                 foreach (var candidate in candidates)
                 {
@@ -605,12 +605,12 @@ public sealed partial class ScanWindow : Window
                 if (diskPath is null) throw new IOException("未找到扫描目录之外的可写缓存位置。" + cacheFailure);
             }
             var token = _cancellation.Token;
-            var retainFileNodes = diskPath is null && _retainFileNodes;
+            var retainFileNodes = diskPath is null && _memoryMode.IsChecked;
             var measureAllocatedSpace = _measureAllocatedSpace;
             var memoryBudgetBytes = CurrentMemoryLimit();
             // Reserve one quarter for directory indexing and displaying the finished scan.
             var traversalBudget = memoryBudgetBytes - memoryBudgetBytes / 4;
-            var (report, index, detailStatus, complete, diagnostics, readTime) = await Task.Run(async () =>
+            var (report, index, detailStatus, complete, diagnostics, readTime, saved) = await Task.Run(async () =>
             {
                 using var detailStore = diskPath is null ? null : new FileDetailStore(diskPath);
                 var report = wholeComputer
@@ -627,7 +627,6 @@ public sealed partial class ScanWindow : Window
                     if (_cancellation == scanCancellation)
                     {
                         _status.Text = report.Cancelled ? "已停止读取，正在整理部分结果…" : "文件读取结束，正在整理目录和列表…";
-                        _status.ToolTip = _status.Text;
                     }
                 });
                 var memoryLimited = report.Root.IncompleteReasons.HasFlag(ScanIncompleteReason.MemoryLimit);
@@ -655,7 +654,7 @@ public sealed partial class ScanWindow : Window
                     detailStatus += " · 已跳过自动保存，可手动导出当前结果";
                 else try
                 {
-                    snapshot = ScanHistory.SaveSnapshot(report, cancellationToken: token);
+                    snapshot = ScanHistory.SaveSnapshot(report, HistoryDirectory, token);
                     detailStatus += " · 已自动保存（保留最近三次）";
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -665,33 +664,40 @@ public sealed partial class ScanWindow : Window
                 var index = await buildIndex;
                 if (snapshot is not null && !token.IsCancellationRequested)
                     ScanHistoryOverview.TryWrite(snapshot, null, report, index);
-                return (report, index, detailStatus, report.Complete, ScanDiagnostics.Summarize(report), readTime);
+                (string Path, long Length, DateTime WriteUtc)? saved = null;
+                if (snapshot is not null)
+                {
+                    try
+                    {
+                        var stamp = ScanHistoryOverview.SnapshotStamp(snapshot);
+                        saved = (snapshot, stamp.Length, stamp.WriteUtc);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
+                return (report, index, detailStatus, report.Complete, ScanDiagnostics.Summarize(report), readTime, saved);
             });
-            _chartCancellation?.Cancel(); ++_chartRequest; _chartSummaries.Clear(); CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false; _report = report; SetHistoryRecord(report.RootPath, report.FinishedUtc); if (_resultFilterButton is not null) _resultFilterButton.IsEnabled = true; _allocatedColumn.Visibility = report.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed; _children = index.Children;
-            if (report.RootPath == ComputerScanner.SelectionName && _children.TryGetValue(0, out var drivesInOrder))
-                drivesInOrder.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path)); _directDirectoryCounts = index.DirectDirectories;
-            _fileDetailsPath = report.FileDetailsPath; _fileDetailsReport = report.FileDetailsPath is null ? null : report;
-            _loadedSnapshot = null;
-            _ = UpdateRecentFiles(report);
+            InstallReport(report, index, complete);
+            _loadedSnapshot = saved;
             livePreview.Dispose();
-            _tree.Items.Clear(); var root = TreeNode(_report.Root); _tree.Items.Add(root); root.IsExpanded = true; root.IsSelected = true;
-            _summary.Text = (complete ? "" : "部分结果 · ") + (minimumMiB == 0 ? "完整统计（包含全部文件）" : $"快速估算（仅累计 > {minimumMiB} MiB 文件）") + $" · {DisplayNodeSize(_report.Root, _report.MinimumFileBytes)}  ·  {_report.Root.TotalFiles:N0} 个文件  ·  {_report.Root.TotalDirectories:N0} 个子目录";
-            if (_report.EstimateExcludedFiles > 0) _summary.Text += $" · 排除小文件 {_report.EstimateExcludedFiles:N0} 个";
+            _tree.Items.Clear();
+            var root = TreeNode(report.Root);
+            _tree.Items.Add(root);
+            root.IsExpanded = true;
+            root.IsSelected = true;
+            if (report.EstimateExcludedFiles > 0) _summary.Text += $" · 跳过小文件 {report.EstimateExcludedFiles:N0} 个";
             elapsed.Stop();
-            _status.Text = $"{(_report.Cancelled ? "已取消，结果不完整" : complete ? "扫描完成" : "扫描完成，部分项未读取")}" +
+            _status.Text = $"{(report.Cancelled ? "已取消，结果不完整" : complete ? "扫描完成" : "扫描完成，部分项未读取")}" +
                 $" · 总计 {elapsed.Elapsed.TotalSeconds:F2} 秒（读取 {readTime.TotalSeconds:F2} 秒，整理 {(elapsed.Elapsed - readTime).TotalSeconds:F2} 秒）" +
-                $" · 问题 {_report.Issues.Count + _report.SuppressedIssueCount}";
-            if (_report.MeasuresAllocatedSpace) _summary.Text += " · 占用 " + (_report.Root.TotalAllocatedBytes is long allocatedBytes ? FormatBytes(allocatedBytes) : "未知（部分未读取）");
-            var limitIssue = _report.Issues.FirstOrDefault(i => i.Operation is "node-limit" or "memory-limit");
+                $" · 问题 {report.Issues.Count + report.SuppressedIssueCount}";
+            var limitIssue = report.Issues.FirstOrDefault(i => i.Operation is "node-limit" or "memory-limit");
             if (limitIssue is not null) _status.Text = (limitIssue.Operation == "node-limit" ? "达到节点数量上限，扫描提前停止。请启用扫描菜单中的文件明细落盘后重新扫描。" : "达到内存保护上限，扫描提前停止；目录数据仍占用内存，当前仅为部分结果。") + " · " + limitIssue.Message;
-            // Full issue paths belong in the tooltip and issue dialog, not a clipped second status line.
             if (report.DriveStrategy is not null) _status.Text += " · " + report.DriveStrategy;
             _status.Text += " · " + diagnostics + detailStatus;
             if (index.SortingCancelled) _status.Text += " · 已停止后续目录排序，扫描统计保留";
-            _status.ToolTip = _status.Text + "\n点击查看问题明细。" + (_report.Issues.Count > 0 ? "\n" + _report.Issues[0].Path + ": " + _report.Issues[0].Message : "");
             _export.IsEnabled = true;
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException
+            or OverflowException or NotSupportedException or System.Security.SecurityException)
         {
             livePreview.Dispose();
             _restoringHistoryView = true;
@@ -712,7 +718,7 @@ public sealed partial class ScanWindow : Window
         finally
         {
             _busy = false;
-            _detailMinimum.IsEnabled = _scan.IsEnabled = true;
+            _detailMinimum.IsEnabled = _scanScope.IsEnabled = _browseButton.IsEnabled = _scan.IsEnabled = true;
             if (interruptedRecent is not null && ReferenceEquals(interruptedRecent, _report))
                 _ = UpdateRecentFiles(interruptedRecent);
             _export.IsEnabled = _report != null;
@@ -725,14 +731,18 @@ public sealed partial class ScanWindow : Window
     }
     private long CurrentMemoryLimit() => ScanResources.ManagedLimit((long)_memoryBudgetGiB << 30);
 
-    private static TextBlock FolderHeader(TreeViewItem item, string text)
+    private TextBlock FolderHeader(TreeViewItem item, string text)
     {
-        var header = new TextBlock { Text = text };
+        var header = new TextBlock { Text = text, ToolTip = text };
         header.PreviewMouseLeftButtonDown += (_, e) =>
         {
             e.Handled = true;
+            var alreadySelected = item.IsSelected;
             item.Focus();
             item.IsSelected = true;
+            if (alreadySelected && _historyPreview is null && CanBrowseFolders && item.Tag is int id
+                && (id != _currentFolderId || _locationColumn.Visibility == Visibility.Visible || _table.SelectedItem is not null))
+                SelectFolder(id);
             if (item.HasItems) item.IsExpanded = true;
         };
         return header;
@@ -743,15 +753,12 @@ public sealed partial class ScanWindow : Window
         var item = new TreeViewItem { Tag = node.Id };
         var header = FolderHeader(item, $"{node.Name}   {DisplayNodeSize(node, _report?.MinimumFileBytes ?? 0)}");
         item.Header = header;
-        var menu = new ContextMenu();
-        var open = new MenuItem { Header = "在资源管理器中打开" };
-        open.Click += (_, _) => OpenInExplorer(node.Path);
-        menu.Items.Add(open);
-        // Attach the menu to the header only. A parent TreeViewItem also contains its descendants.
-        header.ContextMenu = menu;
-        AddAnalysisActions(menu, () => node);
-        header.ContextMenuOpening += (_, _) =>
+        // A shared menu avoids building thousands of MenuItems for a wide branch.
+        header.ContextMenu = _treeMenu;
+        header.ContextMenuOpening += (_, e) =>
         {
+            if (!CanBrowseFolders) { e.Handled = true; return; }
+            _treeContextNode = node;
             if (item.IsSelected) return;
             _selectingTreeContext = true;
             try { item.IsSelected = true; }
@@ -788,9 +795,11 @@ public sealed partial class ScanWindow : Window
             item.Items.Add(next);
         }
     }
-    private void SelectFolder(int id, int pageOffset = 0)
+    private void SelectFolder(int id, int pageOffset = 0) => ShowFolderPage(id, pageOffset, null);
+
+    private void ShowFolderPage(int id, int pageOffset, ScanNode? highlight)
     {
-        try { SelectFolderCore(id, pageOffset); }
+        try { SelectFolderCore(id, pageOffset, highlight); }
         catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
         {
             CancelFolderBrowse();
@@ -804,30 +813,49 @@ public sealed partial class ScanWindow : Window
             _status.Text = "名称筛选耗时过长，本次列表未读取；请清除或简化筛选条件后重试。";
         }
     }
-    private void SelectFolderCore(int id, int pageOffset = 0)
+    private void SelectFolderCore(int id, int pageOffset, ScanNode? highlight)
     {
-        CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false;
         if (_report is null) return;
-        _currentFolderId = id; _folderPageOffset = pageOffset;
-        var reportForChat = _report;
-        var node = reportForChat.Nodes[id];
-        _analysisChat.SetTarget(reportForChat, node.Id, node.Path, () => BuildAnalysisMaterial(reportForChat, node));
-        _selectedPath.Text = node.Path + " · 列表每页10000项，目录树每页2000项（可继续翻页，统计保留全部；排序仅当前页）";
-        if (_report.RootPath == ComputerScanner.SelectionName) _selectedPath.Text += " · 百分比以所在盘已读取的逻辑大小为基准";
-        if (_report.MinimumFileBytes > 0) _selectedPath.Text += $" · 快速估算门槛 > {_report.MinimumFileBytes / 1048576} MiB";
-        if (!_report.RetainsFileNodes) _selectedPath.Text += ReferenceEquals(_fileDetailsReport, _report) && _fileDetailsPath is not null ? " · 文件明细按需读取（每页1000项）" : " · 目录汇总模式：未保留单文件明细";
-        if (node.Incomplete || node.LinkSkipped) _selectedPath.Text += " · " + ScanDiagnostics.DescribeNode(node) + " · 图表及百分比仅基于已读取数据，非完整目录占比";
-        _selectedPath.ToolTip = _selectedPath.Text;
+        // Navigation supersedes pending searches, but preserve input queued during snapshot restoration.
+        if (CanBrowseFolders)
+        {
+            _filterDelay.Stop();
+            if (_runningListQuery) _cancellation?.Cancel();
+            if (HasSearch) _status.Text = "已保留搜索条件 · 按 Enter 或点击“筛选”重新查询";
+        }
+        CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false;
+        _currentFolderId = id;
+        if (highlight is not null && (highlight.IsDirectory || _report.RetainsFileNodes)
+            && _children.TryGetValue(id, out var children) && children.Count > FolderPageSize)
+        {
+            var before = children.TakeWhile(n => n.Id != highlight.Id).Count(_nameFilter);
+            pageOffset = before / FolderPageSize * FolderPageSize;
+        }
+        _folderPageOffset = pageOffset;
+        _upButton.IsEnabled = id != 0 && CanBrowseFolders;
+        var node = _report.Nodes[id];
+        TargetForAnalysis(node);
+        var hint = node.Path + $" · 每页 {FolderPageSize:N0} 项，目录树每页 {TreePageSize:N0} 项，排序仅限当前页";
+        if (_report.RootPath == ComputerScanner.SelectionName) hint += " · 百分比按所在盘已读取的逻辑大小计算";
+        if (_report.MinimumFileBytes > 0) hint += $" · 仅计入 > {FormatBytes(_report.MinimumFileBytes)} 的文件";
+        if (!_report.RetainsFileNodes)
+            hint += _fileDetailsPath is not null ? " · 文件明细每页 1,000 项" : " · 仅保留目录汇总";
+        if (node.Incomplete || node.LinkSkipped) hint += " · " + ScanDiagnostics.DescribeNode(node);
+        _selectedPath.ToolTip = hint;
         _selectedPath.Text = node.Path == "shell:MyComputerFolder" ? "整个电脑" : node.Path;
+        _emptyList.Text = EmptyFolderMessage(node);
         var page = (_children.GetValueOrDefault(id) ?? []).Where(_nameFilter).Skip(pageOffset).Take(FolderPageSize + 1).ToList();
         var hasMore = page.Count > FolderPageSize;
         SetRows(page.Take(FolderPageSize).Select(n => new NodeRow(n, PercentBase(_report, n, node.TotalBytes), _directDirectoryCounts.GetValueOrDefault(n.Id), _report.MeasuresAllocatedSpace, _report.MinimumFileBytes)).ToList());
         _folderPrevious.IsEnabled = pageOffset > 0; _folderNext.IsEnabled = hasMore;
-        _folderPageLabel.Text = $"第{pageOffset / FolderPageSize + 1}页 · {Math.Min(page.Count, FolderPageSize):N0}项";
+        _folderPageLabel.Text = $"{(_report.RetainsFileNodes ? "列表" : "目录")}第{pageOffset / FolderPageSize + 1}页";
+        _folderPageLabel.ToolTip = $"{_folderPageLabel.Text} · 本页 {Math.Min(page.Count, FolderPageSize):N0} 项，排序仅限当前页";
         _folderPager.Visibility = pageOffset > 0 || hasMore ? Visibility.Visible : Visibility.Collapsed;
         RefreshChart();
-        if (_filterDescription.Length > 0) _selectedPath.Text += " · 列表筛选：" + _filterDescription + "（统计和图表为全部项）";
-        BeginFolderFiles(0);
+        if (_filterDescription.Length > 0) _selectedPath.Text += " · 列表筛选 " + _filterDescription;
+        var onDisk = highlight is { IsDirectory: false } && !_report.RetainsFileNodes && _fileDetailsPath is not null;
+        if (!onDisk && highlight is not null) HighlightEntry(highlight);
+        BeginFolderFiles(0, onDisk ? highlight : null);
     }
     private void RefreshChart()
     {
@@ -855,50 +883,84 @@ public sealed partial class ScanWindow : Window
         ++_browseRequest; _browseCancellation?.Cancel(); _browseCancellation = null;
         _filePager.Visibility = Visibility.Collapsed;
     }
-    private void BeginFolderFiles(int offset)
+    private void BeginFolderFiles(int offset, ScanNode? highlight = null)
     {
+        var turningPage = _filePager.Visibility == Visibility.Visible;
         CancelFolderBrowse();
-        if (_busy || _report is null || !ReferenceEquals(_fileDetailsReport, _report) || _fileDetailsPath is null) return;
-        var report = _report; var id = _currentFolderId;
-        if (report.Nodes[id].LinkSkipped) return;
+        if (!CanBrowseFolders || _report is null || !ReferenceEquals(_fileDetailsReport, _report) || _fileDetailsPath is null) return;
+        var id = _currentFolderId;
+        var folder = _report.Nodes[id];
+        if (folder.LinkSkipped || (id == 0 && _report.RootPath == ComputerScanner.SelectionName)
+            || (folder.UnlistedFileCount == 0 && !folder.Incomplete && highlight is null)) return;
         _browseOffset = offset;
-        var cancellation = new CancellationTokenSource(); _browseCancellation = cancellation;
-        var request = _browseRequest;
+        _emptyList.Text = "正在读取文件明细…";
+        var cancellation = new CancellationTokenSource();
+        _browseCancellation = cancellation;
         _filePrevious.IsEnabled = _fileNext.IsEnabled = false;
-        _filePageLabel.Text = "正在读取文件明细…";
-        _filePager.Visibility = Visibility.Visible;
-        _ = PrepareFolderFiles(report, id, _fileDetailsPath, offset, _folderPageOffset, request, cancellation);
+        if (turningPage) _filePager.Visibility = Visibility.Visible;
+        _ = PrepareFolderFiles(_report, id, _fileDetailsPath, offset, _folderPageOffset, _browseRequest, cancellation, highlight);
     }
-    private async Task PrepareFolderFiles(ScanReport report, int id, string storedPath, int offset, int directoryOffset, long request, CancellationTokenSource cancellation)
+
+    private async Task PrepareFolderFiles(ScanReport report, int id, string storedPath, int offset, int directoryOffset,
+        long request, CancellationTokenSource cancellation, ScanNode? highlight)
     {
         try
         {
-            var page = await Task.Run(() => FileDetailStore.ReadPage(storedPath, id, offset, 1000, cancellation.Token, report.FileDetailsStoreId));
-            cancellation.Token.ThrowIfCancellationRequested();
-            if (request != _browseRequest || !ReferenceEquals(report, _report) || id != _currentFolderId || _busy) return;
-            var directoryRows = (_children.GetValueOrDefault(id) ?? []).Where(_nameFilter)
-                .Skip(directoryOffset).Take(FolderPageSize);
-            var fileRows = page.Files.Where(_nameFilter);
-            SetRows(directoryRows.Concat(fileRows)
-                .Select(n => new NodeRow(n, PercentBase(report, n, report.Nodes[id].TotalBytes), _directDirectoryCounts.GetValueOrDefault(n.Id), report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList());
-            _filePrevious.IsEnabled = offset > 0; _fileNext.IsEnabled = page.HasMore;
-            _filePageLabel.Text = $"文件第{offset / 1000 + 1}页 · 读取{page.Files.Count:N0}项（排序和文件筛选仅当前页）";
-            _filePager.Visibility = page.Files.Count > 0 || offset > 0 || page.HasMore ? Visibility.Visible : Visibility.Collapsed;
+            var token = cancellation.Token;
+            var (page, actualOffset) = await Task.Run(() => highlight is null
+                ? (FileDetailStore.ReadPage(storedPath, id, offset, 1000, token, report.FileDetailsStoreId), offset)
+                : FileDetailStore.LocatePage(storedPath, id, highlight.Path, 1000, token, report.FileDetailsStoreId), token);
+            token.ThrowIfCancellationRequested();
+            if (request != _browseRequest || !ReferenceEquals(report, _report) || id != _currentFolderId || !CanBrowseFolders) return;
+            _browseOffset = actualOffset;
+            if (!page.HasMore && (long)actualOffset + page.Files.Count < report.Nodes[id].UnlistedFileCount)
+                throw new InvalidDataException("明细条数少于扫描记录，无法确认文件列表是否完整。");
+            var files = page.Files.Where(_nameFilter)
+                .Select(n => new NodeRow(n, PercentBase(report, n, report.Nodes[id].TotalBytes), 0,
+                    report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList();
+            _emptyList.Text = EmptyFolderMessage(report.Nodes[id]);
+            if (actualOffset == 0 && _table.ItemsSource is System.Collections.ObjectModel.ObservableCollection<NodeRow> initial
+                && (initial.Count == 0 || initial[^1].Node.IsDirectory))
+            {
+                // Preserve the selected directory, scroll offset and materialized rows on a small async append.
+                if (files.Count <= 64)
+                {
+                    foreach (var file in files)
+                    {
+                        file.RecentBytes = _recent?.BytesFor(file.Node);
+                        initial.Add(file);
+                    }
+                }
+                else SetRows(initial.Concat(files).ToList());
+            }
+            else
+            {
+                var directories = (_children.GetValueOrDefault(id) ?? []).Where(_nameFilter)
+                    .Skip(directoryOffset).Take(FolderPageSize)
+                    .Select(n => new NodeRow(n, PercentBase(report, n, report.Nodes[id].TotalBytes),
+                        _directDirectoryCounts.GetValueOrDefault(n.Id), report.MeasuresAllocatedSpace, report.MinimumFileBytes));
+                SetRows(directories.Concat(files).ToList());
+            }
+            if (highlight is not null) HighlightEntry(highlight);
+            _filePrevious.IsEnabled = actualOffset > 0;
+            _fileNext.IsEnabled = page.HasMore;
+            _filePrevious.Visibility = _fileNext.Visibility = Visibility.Visible;
+            _filePageLabel.Text = $"文件第{actualOffset / 1000 + 1}页";
+            _filePageLabel.ToolTip = $"{_filePageLabel.Text} · 读取 {page.Files.Count:N0} 项，排序和文件筛选仅限当前页";
+            _filePager.Visibility = actualOffset > 0 || page.HasMore ? Visibility.Visible : Visibility.Collapsed;
         }
         catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
         {
             if (request == _browseRequest)
             {
                 _table.ItemsSource = null;
-                _filePrevious.IsEnabled = false; _fileNext.IsEnabled = false;
-                _filePageLabel.Text = "名称筛选超时，文件列表未显示；请清除或简化筛选条件。";
-                _filePager.Visibility = Visibility.Visible;
+                ShowFilePageError("名称筛选超时，文件列表未显示；请清除或简化筛选条件。");
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or JsonException or System.Security.SecurityException)
         {
-            if (request == _browseRequest) { _filePageLabel.Text = "文件明细未读取：" + ex.Message; _filePager.Visibility = Visibility.Visible; }
+            if (request == _browseRequest) ShowFilePageError("文件明细未读取：" + ex.Message);
         }
         finally
         {
@@ -920,71 +982,97 @@ public sealed partial class ScanWindow : Window
         catch (OverflowException ex) { if (request == _chartRequest) _status.Text = "图表汇总失败：" + ex.Message; }
         finally { if (ReferenceEquals(_chartCancellation, cancellation)) _chartCancellation = null; cancellation.Dispose(); }
     }
+    private void SetStorageMode(MenuItem selected)
+    {
+        _diskMode.IsChecked = ReferenceEquals(selected, _diskMode);
+        _memoryMode.IsChecked = ReferenceEquals(selected, _memoryMode);
+        _compactMode.IsChecked = ReferenceEquals(selected, _compactMode);
+    }
+
     private Menu BuildMenu()
     {
         var menu = new Menu();
         var file = new MenuItem { Header = "文件" }; menu.Items.Add(file);
         var load = new MenuItem { Header = "打开扫描结果…" }; load.Click += async (_, _) => await LoadReport(); file.Items.Add(load);
         var recent = new MenuItem { Header = "最近三次扫描" };
-        recent.SubmenuOpened += (_, _) =>
-        {
-            recent.Items.Clear();
-            try
-            {
-                foreach (var snapshot in ScanHistory.Recent())
-                {
-                    var entry = new MenuItem { Header = File.GetLastWriteTime(snapshot).ToString("yyyy-MM-dd HH:mm:ss") };
-                    entry.Click += async (_, _) => await LoadReport(snapshot);
-                    recent.Items.Add(entry);
-                }
-                if (recent.Items.Count == 0) recent.Items.Add(new MenuItem { Header = "暂无保存结果", IsEnabled = false });
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            { _status.Text = "历史结果未读取：" + ex.Message; }
-        };
+        recent.SubmenuOpened += (_, _) => FillHistoryMenu(recent);
         file.Items.Add(recent);
-        var save = new MenuItem { Header = "保存扫描结果…" }; save.Click += async (_, _) => await ExportReport(); file.Items.Add(save);
-        var export = new MenuItem { Header = "导出报告…" }; export.Click += async (_, _) => await ExportReport(); file.Items.Add(export);
-        var exportChart = new MenuItem { Header = "导出图表 PNG…" }; exportChart.Click += (_, _) => ExportChart(); file.Items.Add(exportChart);
+        var save = new MenuItem { Header = "保存扫描快照（JSON）…" };
+        save.Click += async (_, _) => await ExportReport(snapshot: true);
+        file.Items.Add(save);
+        var export = new MenuItem { Header = "导出报告…" };
+        export.Click += async (_, _) => await ExportReport();
+        file.Items.Add(export);
+        var exportChart = new MenuItem { Header = "导出图表 PNG…" };
+        exportChart.Click += (_, _) => ExportChart();
+        file.Items.Add(exportChart);
+        file.SubmenuOpened += (_, _) =>
+        {
+            save.IsEnabled = export.IsEnabled = _export.IsEnabled;
+            exportChart.IsEnabled = !_busy && _chart.HasData && _chartRow.Height.Value > 0;
+            load.IsEnabled = recent.IsEnabled = !_busy || _interruptible is not null;
+        };
         var settings = new MenuItem { Header = "保存当前设置" }; settings.Click += (_, _) => SaveSettings(); file.Items.Add(settings);
         var exit = new MenuItem { Header = "退出" }; exit.Click += (_, _) => Close(); file.Items.Add(exit);
         var scan = new MenuItem { Header = "扫描" }; menu.Items.Add(scan);
-        var start = new MenuItem { Header = "扫描目录" }; start.Click += async (_, _) => await StartScan(); scan.Items.Add(start);
-        var allocated = new MenuItem { Header = "统计占用空间（下次扫描，硬链接去重）", IsCheckable = true };
-        allocated.Click += (_, _) => { if (_busy) { allocated.IsChecked = _measureAllocatedSpace; return; } _measureAllocatedSpace = allocated.IsChecked; };
+        var start = new MenuItem { Header = "开始扫描" };
+        start.Click += async (_, _) => await StartScan();
+        scan.Items.Add(start);
+        var stop = new MenuItem { Header = "停止当前操作" };
+        stop.Click += (_, _) => RequestStop();
+        scan.Items.Add(stop);
+        scan.Items.Add(new Separator());
+        var allocated = new MenuItem { Header = "统计实际占用（硬链接去重）", IsCheckable = true };
+        allocated.Click += (_, _) => _measureAllocatedSpace = allocated.IsChecked;
         scan.Items.Add(allocated);
-        scan.Items.Add(_diskMode);
+        var storage = new MenuItem { Header = "文件明细" };
+        foreach (var mode in new[] { _diskMode, _memoryMode, _compactMode })
+        {
+            mode.Click += (_, _) => SetStorageMode(mode);
+            storage.Items.Add(mode);
+        }
+        scan.Items.Add(storage);
         var memoryBudget = new MenuItem { Header = "内存上限（按可用内存自动下调）" };
         foreach (var gib in new[] { 2, 4, 8, 16 })
         {
             var choice = new MenuItem { Header = $"{gib} GiB", IsCheckable = true, Tag = gib };
-            choice.Click += (_, _) => { if (!_busy) _memoryBudgetGiB = gib; };
+            choice.Click += (_, _) => _memoryBudgetGiB = gib;
             memoryBudget.Items.Add(choice);
         }
         memoryBudget.SubmenuOpened += (_, _) =>
         {
-            foreach (MenuItem choice in memoryBudget.Items) { choice.IsChecked = (int)choice.Tag == _memoryBudgetGiB; choice.IsEnabled = !_busy; }
+            foreach (MenuItem choice in memoryBudget.Items) choice.IsChecked = (int)choice.Tag == _memoryBudgetGiB;
         };
         scan.Items.Add(memoryBudget);
-        var compact = _compactMode;
-        compact.Click += (_, _) => { if (_busy) { compact.IsChecked = !_retainFileNodes; return; } _retainFileNodes = !compact.IsChecked; };
-        scan.Items.Add(compact);
-        var stop = new MenuItem { Header = "停止扫描" }; stop.Click += (_, _) => _cancellation?.Cancel(); scan.Items.Add(stop);
+        scan.SubmenuOpened += (_, e) =>
+        {
+            if (!ReferenceEquals(e.OriginalSource, scan)) return;
+            start.IsEnabled = _scan.IsEnabled;
+            stop.IsEnabled = _cancel.IsEnabled;
+            allocated.IsChecked = _measureAllocatedSpace;
+            allocated.IsEnabled = storage.IsEnabled = memoryBudget.IsEnabled = _scan.IsEnabled;
+        };
+        scan.Items.Add(new Separator());
         var filter = new MenuItem { Header = "名称筛选…" }; filter.Click += (_, _) => ConfigureNameFilter(); scan.Items.Add(filter);
         var advanced = new MenuItem { Header = "高级列表筛选…" }; advanced.Click += (_, _) => ConfigureAdvancedFilter(); scan.Items.Add(advanced);
         var clearFilter = new MenuItem { Header = "清除列表筛选" };
         clearFilter.Click += (_, _) =>
         {
-            _nameFilter = _ => true; _quickSearchText = ""; _searchInput.Clear(); _nameMasks = _filterDescription = "";
-            _filterExclude = false; _advancedFilter = null;
-            SelectFolder(_currentFolderId);
+            _nameFilter = _ => true;
+            _nameMasks = _filterDescription = "";
+            _filterExclude = false;
+            _advancedFilter = null;
+            ClearSearch();
         };
         scan.Items.Add(clearFilter);
         var view = new MenuItem { Header = "查看" }; menu.Items.Add(view);
         var allocatedRank = new MenuItem { Header = "全局实际占用排序" };
         allocatedRank.Click += async (_, _) => await ShowReport("全局实际占用排序");
         view.Items.Add(allocatedRank);
-        var up = new MenuItem { Header = "上一级" }; up.Click += (_, _) => NavigateUp(); view.Items.Add(up);
+        var up = new MenuItem { Header = "上一级" };
+        up.SetBinding(IsEnabledProperty, new Binding(nameof(IsEnabled)) { Source = _upButton });
+        up.Click += (_, _) => NavigateUp();
+        view.Items.Add(up);
         var chart = new MenuItem { Header = "显示图表", IsCheckable = true, IsChecked = true };
         view.SubmenuOpened += (_, _) => chart.IsChecked = _chartRow.Height.Value > 0;
         chart.Click += (_, _) => SetChartVisible(chart.IsChecked); view.Items.Add(chart);
@@ -1000,6 +1088,11 @@ public sealed partial class ScanWindow : Window
         view.Items.Add(detailPrevious);
         view.SubmenuOpened += (_, _) =>
         {
+            directFiles.IsEnabled = !_busy && _report is not null
+                && (_currentFolderId != 0 || _report.RootPath != ComputerScanner.SelectionName);
+            issues.IsEnabled = !_busy && _report is not null;
+            allocatedRank.IsEnabled = !_busy && _report is not null;
+            chart.IsEnabled = !_busy && _report is not null;
             var hasStoredFiles = !_busy && _report is not null && ReferenceEquals(_report, _fileDetailsReport) && _fileDetailsPath is not null;
             detailFirst.IsEnabled = hasStoredFiles;
             detailNext.IsEnabled = hasStoredFiles && _detailPageFolder == _currentFolderId && _detailHasMore;
@@ -1017,18 +1110,41 @@ public sealed partial class ScanWindow : Window
         diagnostics.Items.Add(hangProbe);
 #endif
         var reports = new MenuItem { Header = "报表" }; menu.Items.Add(reports);
+        reports.SubmenuOpened += (_, _) =>
+        {
+            foreach (MenuItem item in reports.Items) item.IsEnabled = !_busy && _report is not null;
+        };
         foreach (var kind in new[] { "文件和目录", "最大文件", "最大目录", "最大文件和目录", "最旧文件", "最旧目录", "最旧文件和目录", "最新文件", "最新目录", "最新文件和目录", "最长路径" })
         { var item = new MenuItem { Header = kind }; item.Click += async (_, _) => await ShowReport(kind); reports.Items.Add(item); }
         return menu;
     }
+    private (CancellationToken Token, long Request) BeginListQuery()
+    {
+        CancelFolderBrowse();
+        _runningListQuery = _busy = true;
+        _interruptible = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _export.IsEnabled = false;
+        _cancellation = new CancellationTokenSource();
+        _cancel.IsEnabled = true;
+        return (_cancellation.Token, _browseRequest);
+    }
+
+    private void EndListQuery()
+    {
+        _runningListQuery = _busy = false;
+        _scan.IsEnabled = true;
+        _export.IsEnabled = _report is not null;
+        _cancel.IsEnabled = false;
+        _cancellation?.Dispose();
+        _cancellation = null;
+        EndInterruptibleOperation();
+    }
+
     private async Task LoadDirectFiles(int? pageOffset = null)
     {
         if (_report is null || _busy) return;
-        CancelFolderBrowse();
         var report = _report; var id = _currentFolderId; var path = report.Nodes[id].Path;
-        _busy = true; _scan.IsEnabled = _export.IsEnabled = false;
-        _cancellation = new CancellationTokenSource(); _cancel.IsEnabled = true;
-        var token = _cancellation.Token;
+        var (token, request) = BeginListQuery();
         try
         {
             var storedPath = ReferenceEquals(report, _fileDetailsReport) ? _fileDetailsPath : null;
@@ -1036,12 +1152,15 @@ public sealed partial class ScanWindow : Window
             var page = await Task.Run(() => storedPath is null ? DirectoryFileReader.Read(path, 1000, token, report.MinimumFileBytes)
                 : StoredPage(pageOffset.HasValue ? FileDetailStore.ReadPage(storedPath, id, pageOffset.Value, 1000, token, report.FileDetailsStoreId) : FileDetailStore.ReadLargest(storedPath, id, 1000, token, report.FileDetailsStoreId)));
             token.ThrowIfCancellationRequested();
-            if (!ReferenceEquals(report, _report) || id != _currentFolderId) return;
-            var rows = page.Files.Where(_nameFilter).Select(n => new NodeRow(n, PercentBase(report, n, 0), 0, storedPath is not null && report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList();
+            if (request != _browseRequest || !ReferenceEquals(report, _report) || id != _currentFolderId) return;
+            var rows = page.Files.Where(_nameFilter).Select(n => new NodeRow(n, PercentBase(report, n, report.Nodes[id].TotalBytes), 0, storedPath is not null && report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList();
+            _emptyList.Text = "本页没有匹配的文件";
             SetRows(rows); _folderPager.Visibility = Visibility.Collapsed;
             _detailPageFolder = pageOffset.HasValue ? id : -1; _detailPageOffset = pageOffset ?? 0; _detailHasMore = page.Truncated;
             _selectedPath.Text = path + (storedPath is null ? " · 实时文件明细（不属于扫描快照）" : pageOffset.HasValue ? $" · 扫描明细第{pageOffset.Value / 1000 + 1}页（扫描顺序，排序仅当前页）" : " · 扫描时保存的文件明细（大小前1000项）");
             if (_filterDescription.Length > 0) _selectedPath.Text += " · 仅筛选本次读取的至多1000项：" + _filterDescription + "（不代表全部文件的匹配结果）";
+            _selectedPath.ToolTip = _selectedPath.Text;
+            TargetForAnalysis(report.Nodes[id]);
             _status.Text = $"已读取 {page.Files.Count} 项，筛选后显示 {rows.Count} 项；跳过文件链接 {page.SkippedLinks} 项" + (page.Truncated ? (pageOffset.HasValue ? "，可使用下一页继续查看。" : "，当前仅显示1000项，扫描明细可使用分页查看。") : "。");
             _chartCancellation?.Cancel(); ++_chartRequest; _chart.SetSummary([]);
         }
@@ -1052,16 +1171,19 @@ public sealed partial class ScanWindow : Window
             _chartCancellation?.Cancel(); ++_chartRequest; _chart.SetSummary([]);
             _status.Text = "名称筛选超时，文件明细未显示；请清除或简化筛选条件。";
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { _status.Text = "文件明细读取已取消。"; }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or JsonException or System.Security.SecurityException)
-        { _status.Text = "文件明细未读取：" + ex.Message; }
-        finally { _busy = false; _scan.IsEnabled = true; _export.IsEnabled = _report != null; _cancel.IsEnabled = false; _cancellation.Dispose(); _cancellation = null; }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        { if (request == _browseRequest) _status.Text = "文件明细读取已取消。"; }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or JsonException or System.Security.SecurityException)
+        { if (request == _browseRequest) _status.Text = "文件明细未读取：" + ex.Message; }
+        finally { EndListQuery(); }
     }
     private static DirectoryFilePage StoredPage(StoredFilePage page) => new(page.Files, page.HasMore);
     private void ShowIssues()
     {
         if (_report is null) { _status.Text = "尚无扫描结果。"; return; }
-        var dialog = new Window { Owner = this, Title = "扫描问题明细", Width = 950, Height = 520, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var dialog = new Window { Owner = this, Title = "扫描问题明细", Width = Math.Min(950, ActualWidth * 0.96),
+            Height = Math.Min(520, ActualHeight * 0.95), WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Resources = InterfaceTheme.Create() };
         var panel = new DockPanel { Margin = new Thickness(10) };
         var summary = new TextBlock { Text = $"扫描问题 {_report.Issues.Count + _report.SuppressedIssueCount:N0} 条（含读取失败及安全限制）；保留 {_report.Issues.Count:N0} 条明细，省略 {_report.SuppressedIssueCount:N0} 条。跳过链接单独统计。", TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
         DockPanel.SetDock(summary, Dock.Top); panel.Children.Add(summary);
@@ -1089,9 +1211,18 @@ public sealed partial class ScanWindow : Window
     }
     private void NavigateUp()
     {
-        if (_report is null) return;
-        var parent = _report.Nodes[_currentFolderId].ParentId;
-        if (parent.HasValue) SelectFolder(parent.Value);
+        if (!_upButton.IsEnabled) return;
+        if (_tree.SelectedItem is TreeViewItem selected &&
+            ItemsControl.ItemsControlFromItemContainer(selected) is TreeViewItem parentItem &&
+            (_historyPreview is not null || selected.Tag is int id && id == _currentFolderId))
+        {
+            parentItem.IsSelected = true;
+            if (parentItem.Header is FrameworkElement header) header.BringIntoView();
+            else parentItem.BringIntoView();
+            return;
+        }
+        if (_historyPreview is null && _report?.Nodes[_currentFolderId].ParentId is int parent)
+            OpenFolder(parent);
     }
     private void OpenInExplorer(string directory)
     {
@@ -1113,17 +1244,35 @@ public sealed partial class ScanWindow : Window
     }
     private void AddAnalysisActions(ContextMenu menu, Func<ScanNode?> selected)
     {
-        var delete = new MenuItem { Header = "删除（移到回收站）…" };
+        var setScope = new MenuItem { Header = "设为扫描目录" };
+        setScope.Click += (_, _) =>
+        {
+            if (selected() is not { IsDirectory: true } folder || !_scanScope.IsEnabled) return;
+            SetTargetPath(folder.Id == 0 && _report?.RootPath == ComputerScanner.SelectionName
+                ? ComputerScanner.SelectionName : folder.Path);
+            _status.Text = "已选择扫描范围 · " + _scanTarget;
+        };
+        var delete = new MenuItem { Header = "移到回收站…" };
+        menu.Opened += (_, _) =>
+        {
+            var node = selected();
+            setScope.Visibility = node is { IsDirectory: true } ? Visibility.Visible : Visibility.Collapsed;
+            setScope.IsEnabled = _scanScope.IsEnabled && node is { LinkSkipped: false };
+            delete.IsEnabled = !_busy && node is { LinkSkipped: false } && node.Path != "shell:MyComputerFolder"
+                && !string.Equals(Path.GetPathRoot(node.Path), node.Path, StringComparison.OrdinalIgnoreCase);
+        };
         delete.Click += (_, _) => { if (selected() is ScanNode node) DeleteSelected(node); };
         var analyze = new MenuItem { Header = "AI 分析…" };
         analyze.Click += (_, _) =>
         {
-            if (selected() is not ScanNode node || _report is not { } report) return;
-            _analysisChat.SetTarget(report, node.Id, node.Path, () => BuildAnalysisMaterial(report, node));
+            if (selected() is not ScanNode node || _report is null) return;
+            TargetForAnalysis(node);
             _analysisChat.FocusComposer();
         };
-        menu.Items.Add(delete);
+        menu.Items.Add(setScope);
         menu.Items.Add(analyze);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(delete);
     }
 
     private string BuildAnalysisMaterial(ScanReport report, ScanNode node)
@@ -1142,7 +1291,10 @@ public sealed partial class ScanWindow : Window
         text.AppendLine($"去重累计占用字节：{(report.MeasuresAllocatedSpace ? node.TotalAllocatedBytes?.ToString() ?? "未知" : "未统计")}");
         text.AppendLine($"文件数：{node.TotalFiles}；子目录数：{node.TotalDirectories}");
         text.AppendLine($"读取状态：{state}。{ScanDiagnostics.DescribeNode(node)}");
-        text.AppendLine($"扫描时间：{report.FinishedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}。整份扫描{(report.Complete ? "完整" : "有未读项目")}。材料来自快照，未读取文件内容。");
+        if (!node.IsDirectory && node.ParentId is null)
+            text.AppendLine("该文件来自本次实时读取的目录明细，仅获取文件元数据，未读取文件内容。");
+        else
+            text.AppendLine($"扫描时间：{report.FinishedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}。整份扫描{(_reportComplete ? "完整" : "有未读项目")}。材料来自快照，未读取文件内容。");
         if (report.MinimumFileBytes > 0)
             text.AppendLine($"快速估算仅计入逻辑长度严格大于 {report.MinimumFileBytes} 字节的文件。目录统计仅覆盖计入项，零值无法证明目录为空。");
         if (_recent is { } recent && ReferenceEquals(report, _report) && recent.BytesFor(node) is long recentBytes)
@@ -1183,8 +1335,20 @@ public sealed partial class ScanWindow : Window
     {
         try
         {
-            new DesktopSettings { Width = RestoreBounds.Width, Height = RestoreBounds.Height,
-                LastPath = _path.Text, NameMasks = _nameMasks, Exclude = _filterExclude, Bars = _chart.Bars, ShowChart = _chartRow.Height.Value > 0, AdvancedFilter = _advancedFilter, RetainFileNodes = _retainFileNodes, MemoryBudgetGiB = _memoryBudgetGiB }.Save();
+            if (!long.TryParse(_detailMinimum.Text.Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var minimum) || minimum < 0 || minimum > long.MaxValue / 1048576)
+            {
+                _status.Text = "请先输入有效的扫描门槛，再保存设置。";
+                return;
+            }
+            new DesktopSettings
+            {
+                Width = RestoreBounds.Width, Height = RestoreBounds.Height, LastPath = _scanTarget,
+                NameMasks = _nameMasks, Exclude = _filterExclude, AdvancedFilter = _advancedFilter,
+                Bars = _chart.Bars, ShowChart = _chartRow.Height.Value > 0,
+                RetainFileNodes = _memoryMode.IsChecked, StoreDetailsOnDisk = _diskMode.IsChecked,
+                MinimumMiB = minimum, MeasureAllocatedSpace = _measureAllocatedSpace, MemoryBudgetGiB = _memoryBudgetGiB
+            }.Save();
             _status.Text = "设置已保存：" + DesktopSettings.FilePath;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
@@ -1192,8 +1356,8 @@ public sealed partial class ScanWindow : Window
     }
     private void SetChartVisible(bool visible)
     {
-        _chartRow.MinHeight = visible ? 140 : 0;
-        _chartRow.Height = new GridLength(visible ? 220 : 0);
+        _chartRow.MinHeight = 0;
+        _chartRow.Height = visible ? new GridLength(0.85, GridUnitType.Star) : new GridLength(0);
         RefreshChart();
         _chartSplitterRow.Height = new GridLength(visible ? 6 : 0);
         foreach (UIElement child in _details.Children)
@@ -1201,9 +1365,9 @@ public sealed partial class ScanWindow : Window
     }
     private void SetProgress(bool running)
     {
+        _upButton.IsEnabled = !running && _report is not null && _currentFolderId != 0;
         _recentButton.Visibility = running || _report is null ? Visibility.Collapsed : Visibility.Visible;
-        if (running) _recentColumn.Visibility = Visibility.Collapsed;
-        else if (_recent is { FileCount: > 0 } recent) ShowRecentColumn(recent);
+        if (!running && _recent is { FileCount: > 0 } recent) ShowRecentColumn(recent);
         _progress.IsIndeterminate = running;
         _progress.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -1287,13 +1451,10 @@ public sealed partial class ScanWindow : Window
     private void ShowHistoryOverview(ScanHistoryOverview overview)
     {
         SetHistoryRecord(overview.RootPath, overview.FinishedUtc);
-        _summary.Text = (overview.Complete ? "" : "部分结果 · ")
-            + (overview.MinimumFileBytes > 0 ? $"快速估算（> {FormatBytes(overview.MinimumFileBytes)}） · " : "")
-            + $"{DisplayNodeSize(overview.Root, overview.MinimumFileBytes)} · {overview.Root.TotalFiles:N0} 个文件 · {overview.Root.TotalDirectories:N0} 个子目录";
-        if (overview.MeasuresAllocatedSpace)
-            _summary.Text += " · 占用 " + (overview.Root.TotalAllocatedBytes is long bytes ? FormatBytes(bytes) : "未知（部分未读取）");
-
+        _summary.Text = Summary(overview.Root, overview.Complete, overview.MinimumFileBytes, overview.MeasuresAllocatedSpace);
         _historyPreview = overview;
+        _recentColumn.Visibility = Visibility.Collapsed;
+        _emptyList.Text = "正在载入此目录…";
         _previewNodeId = 0;
         var root = PreviewTreeNode(overview, overview.Root, overview.Root.TotalBytes);
         foreach (var entry in OverviewEntries(overview).Where(entry => entry.Node.IsDirectory))
@@ -1301,9 +1462,10 @@ public sealed partial class ScanWindow : Window
         _tree.Items.Clear();
         _tree.Items.Add(root);
         root.IsExpanded = true;
-        _tree.IsEnabled = overview.DrivePages is not null;
+        _tree.IsEnabled = true;
         _allocatedColumn.Visibility = overview.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed;
-        _table.IsEnabled = false;
+        _locationColumn.Visibility = Visibility.Collapsed;
+        _table.IsEnabled = true;
         root.IsSelected = true;
         _status.Text = overview.DrivePages is null
             ? "已显示扫描概览 · 正在恢复完整目录…"
@@ -1338,6 +1500,7 @@ public sealed partial class ScanWindow : Window
     private void ShowHistoryPreviewRows(ScanHistoryOverview overview, ScanNode node, long driveBytes)
     {
         var id = node.Id;
+        _upButton.IsEnabled = id != 0;
         if (id == 0)
         {
             _previewNodeId = 0;
@@ -1355,6 +1518,7 @@ public sealed partial class ScanWindow : Window
             _selectedPath.Text = node.Path + (page is null ? " · 正在载入所选目录…" : page.HasMore
                 ? $" · 扫描概览前 {page.Entries.Length} 项" : " · 扫描概览");
         }
+        _selectedPath.ToolTip = _selectedPath.Text;
     }
 
     private static void CollectExpandedPreviewNodes(ItemsControl parent, HashSet<int> expanded)
@@ -1379,14 +1543,21 @@ public sealed partial class ScanWindow : Window
 
     private async Task LoadReport(string? source = null, bool automatic = false)
     {
-        if (_busy) return;
-        var dialog = new OpenFileDialog { Title = "打开 Flash-X 扫描结果", Filter = "Flash-X JSON|*.json" };
-        if (source is null && dialog.ShowDialog(this) != true) return;
-        var snapshotFile = Path.GetFullPath(source ?? dialog.FileName);
+        if (_busy && (_interruptible is null || automatic)) return;
+        if (source is null)
+        {
+            var dialog = new OpenFileDialog { Title = "打开 Flash-X 扫描结果", Filter = "Flash-X JSON|*.json" };
+            if (dialog.ShowDialog(this) != true) return;
+            source = dialog.FileName;
+        }
+        if (!await ReadyForNewResult()) return;
+        var snapshotFile = Path.GetFullPath(source);
         Action? restorePreview = null;
         int? resumeBrowseOffset = null;
         var reportChanged = false;
-        _busy = true; _scan.IsEnabled = _export.IsEnabled = false;
+        _interruptible = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _busy = true;
+        _export.IsEnabled = false;
         _cancellation = new CancellationTokenSource(); _cancel.IsEnabled = true;
         var token = _cancellation.Token;
         var memoryBudgetBytes = CurrentMemoryLimit();
@@ -1414,8 +1585,11 @@ public sealed partial class ScanWindow : Window
                 var previousSelection = _tree.SelectedItem as TreeViewItem;
                 var previousFilePager = _filePager.Visibility;
                 var previousPath = _selectedPath.Text;
+                var previousPathHint = _selectedPath.ToolTip;
+                var previousEmpty = _emptyList.Text;
                 var previousSummary = _summary.Text;
                 var previousAllocation = _allocatedColumn.Visibility;
+                var previousLocation = _locationColumn.Visibility;
                 var previousTime = _historyFinishedUtc;
                 var previousLabel = _historyLabel.Text;
                 var previousHint = _historySelector.ToolTip;
@@ -1437,8 +1611,11 @@ public sealed partial class ScanWindow : Window
                     _table.ItemsSource = previousRows;
                     _filePager.Visibility = previousFilePager;
                     _selectedPath.Text = previousPath;
+                    _selectedPath.ToolTip = previousPathHint;
+                    _emptyList.Text = previousEmpty;
                     _summary.Text = previousSummary;
                     _allocatedColumn.Visibility = previousAllocation;
+                    _locationColumn.Visibility = previousLocation;
                     _historyFinishedUtc = previousTime;
                     _historyLabel.Text = previousLabel;
                     _historySelector.ToolTip = previousHint;
@@ -1446,11 +1623,11 @@ public sealed partial class ScanWindow : Window
                 };
                 CancelFolderBrowse();
                 _folderPager.Visibility = Visibility.Collapsed;
-                _analysisChat.IsEnabled = false;
+                _analysisChat.SetRestoring(true);
                 ShowHistoryOverview(overview);
                 await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.Background);
             }
-            var (report, index, detailStatus) = await Task.Run(() =>
+            var (report, index, detailStatus, complete) = await Task.Run(() =>
             {
                 var writeOverview = (overview is null || overview.RootPath == ComputerScanner.SelectionName && overview.FolderPages is null)
                     && (automatic || ScanHistory.IsStoredSnapshot(snapshotFile));
@@ -1470,7 +1647,7 @@ public sealed partial class ScanWindow : Window
                     { detailStatus = " · 文件明细不可用：" + ex.Message; }
                 }
                 if (writeOverview) ScanHistoryOverview.TryWrite(snapshotFile, stamp, report, index);
-                return (report, index, detailStatus);
+                return (report, index, detailStatus, report.Complete);
             });
             token.ThrowIfCancellationRequested();
             restorePreview = null;
@@ -1480,11 +1657,7 @@ public sealed partial class ScanWindow : Window
             var expandedNodes = new HashSet<int>();
             if (_historyPreview is not null) CollectExpandedPreviewNodes(_tree, expandedNodes);
             _historyPreview = null;
-            _chartCancellation?.Cancel(); ++_chartRequest; _chartSummaries.Clear(); CancelFolderBrowse(); _detailPageFolder = -1; _detailPageOffset = 0; _detailHasMore = false; _report = report; SetHistoryRecord(report.RootPath, report.FinishedUtc); if (_resultFilterButton is not null) _resultFilterButton.IsEnabled = true; _allocatedColumn.Visibility = report.MeasuresAllocatedSpace ? Visibility.Visible : Visibility.Collapsed; _children = index.Children;
-            if (report.RootPath == ComputerScanner.SelectionName && _children.TryGetValue(0, out var drivesInOrder))
-                drivesInOrder.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Path, b.Path)); _directDirectoryCounts = index.DirectDirectories; _path.Text = _scanTarget;
-            _fileDetailsPath = report.FileDetailsPath; _fileDetailsReport = report.FileDetailsPath is null ? null : report;
-            _ = UpdateRecentFiles(report);
+            InstallReport(report, index, complete);
             _tree.Items.Clear();
             var root = TreeNode(report.Root);
             _tree.Items.Add(root);
@@ -1503,9 +1676,7 @@ public sealed partial class ScanWindow : Window
             }
             selectedItem.IsSelected = true;
             if (_currentFolderId != (int)selectedItem.Tag) SelectFolder((int)selectedItem.Tag);
-            _summary.Text = (report.Complete ? "" : "部分结果 · ") + (report.MinimumFileBytes > 0 ? $"快速估算（仅累计 > {FormatBytes(report.MinimumFileBytes)} 的文件） · " : "") + $"{DisplayNodeSize(report.Root, report.MinimumFileBytes)} · {report.Root.TotalFiles:N0} 个文件 · {report.Root.TotalDirectories:N0} 个子目录";
-            if (report.MeasuresAllocatedSpace) _summary.Text += " · 占用 " + (report.Root.TotalAllocatedBytes is long allocatedBytes ? FormatBytes(allocatedBytes) : "未知（部分未读取）");
-            _status.Text = $"已加载快照（不代表当前磁盘状态）· 完整：{(report.Complete ? "是" : "否")} · {report.FinishedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss}" + detailStatus;
+            _status.Text = $"已载入 {report.FinishedUtc.ToLocalTime():yyyy-MM-dd HH:mm:ss} 的扫描记录" + detailStatus;
         }
         catch (OperationCanceledException) { _status.Text = "已取消加载，保留原扫描结果。"; }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or ArgumentException)
@@ -1514,7 +1685,8 @@ public sealed partial class ScanWindow : Window
         {
             _historyPreview = null;
             restorePreview?.Invoke();
-            _tree.IsEnabled = _table.IsEnabled = _analysisChat.IsEnabled = true;
+            _tree.IsEnabled = _table.IsEnabled = true;
+            _analysisChat.SetRestoring(false);
             _cancel.IsEnabled = false;
             _cancellation.Dispose();
             _cancellation = null;
@@ -1522,104 +1694,65 @@ public sealed partial class ScanWindow : Window
             _scan.IsEnabled = true;
             _export.IsEnabled = _report != null;
             SetProgress(false);
-            if (reportChanged) BeginFolderFiles(0);
-            else if (resumeBrowseOffset is int offset) BeginFolderFiles(offset);
+            EndInterruptibleOperation();
+            if (!_closing)
+            {
+                if (reportChanged) BeginFolderFiles(0);
+                else if (resumeBrowseOffset is int offset) BeginFolderFiles(offset);
+            }
         }
     }
-    private async Task ShowReport(string kind)
+    private async Task ExportReport(bool snapshot = false)
     {
         if (_report is null || _busy) return;
-        CancelFolderBrowse();
-        if (!_report.RetainsFileNodes && kind != "文件和目录" && (kind.EndsWith("文件") || kind.EndsWith("文件和目录") || kind == "最长路径"))
-        { _status.Text = "目录汇总模式未保留文件明细，不能生成该完整报表。"; return; }
-        if (kind == "文件和目录") { SelectFolder(_currentFolderId); return; }
-        var scope = kind.EndsWith("文件和目录") || kind == "最长路径" ? ReportScope.All : kind.EndsWith("目录") ? ReportScope.Directories : ReportScope.Files;
-        var byAllocation = kind == "全局实际占用排序";
-        if (byAllocation && !_report.MeasuresAllocatedSpace)
+        var dialog = new SaveFileDialog
         {
-            _status.Text = "此记录未统计实际占用。请在“扫描”菜单开启统计后重新扫描。";
+            Title = snapshot ? "保存扫描快照" : "导出扫描报告",
+            FileName = "Flash-X-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"),
+            DefaultExt = snapshot ? ".json" : ".md",
+            Filter = snapshot ? "JSON 扫描快照|*.json" : "AI 分析摘要（Markdown）|*.md|JSON 扫描快照|*.json|CSV 统计表|*.csv|XML 统计表|*.xml",
+            OverwritePrompt = false
+        };
+        if (dialog.ShowDialog(this) != true || _busy) return;
+        var destination = dialog.FileName;
+        if (File.Exists(destination) || Directory.Exists(destination))
+        {
+            _status.Text = "目标已存在，请换一个文件名再保存。";
             return;
         }
-        var globalSize = kind == "全局大小筛选" || byAllocation;
-        if (globalSize) scope = ReportScope.All;
-        var order = byAllocation ? ReportOrder.LargestAllocated : globalSize || kind.StartsWith("最大") ? ReportOrder.Largest : kind.StartsWith("最旧") ? ReportOrder.Oldest : kind.StartsWith("最新") ? ReportOrder.Newest : ReportOrder.LongestPath;
         var report = _report;
-        var filter = _nameFilter;
-        var directoryCounts = _directDirectoryCounts;
-        _busy = true; _scan.IsEnabled = _export.IsEnabled = false;
-        _status.Text = globalSize ? "正在筛选整份扫描结果…" : "正在后台生成报表…";
-        _cancellation = new CancellationTokenSource(); _cancel.IsEnabled = true;
-        var token = _cancellation.Token;
-        List<NodeRow> rows;
-        bool partialGlobalResult;
-        string? missingDetails;
-        try
-        {
-            (rows, partialGlobalResult, missingDetails) = await Task.Run(() =>
-            {
-                IEnumerable<ScanNode> directories = report.Nodes.Skip(1);
-                List<NodeRow> SelectRows(IEnumerable<ScanNode> candidates) =>
-                    ReportQuery.SelectTop(candidates, scope, order, 10000, filter, token)
-                        .Select(n => new NodeRow(n, PercentBase(report, n, report.Root.TotalBytes),
-                            directoryCounts.GetValueOrDefault(n.Id), report.MeasuresAllocatedSpace, report.MinimumFileBytes)).ToList();
-
-                var partial = globalSize && !report.Complete;
-                if (!globalSize || report.RetainsFileNodes) return (SelectRows(directories), partial, (string?)null);
-                if (report.FileDetailsPath is not string details)
-                    return (SelectRows(directories), partial, "未保存文件明细");
-                try
-                {
-                    return (SelectRows(directories.Concat(FileDetailStore.ReadAllFiles(details, report.FileDetailsStoreId, token))),
-                        partial, (string?)null);
-                }
-                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
-                {
-                    return (SelectRows(directories), partial, "文件明细不可读");
-                }
-            });
-            token.ThrowIfCancellationRequested();
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { _status.Text = "报表已取消，保留之前视图。"; return; }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or IOException or InvalidDataException or UnauthorizedAccessException or JsonException or System.Text.RegularExpressions.RegexMatchTimeoutException)
-        { _status.Text = "报表未生成，保留之前视图：" + ex.Message; return; }
-        finally { _busy = false; _scan.IsEnabled = true; _export.IsEnabled = _report != null; _cancel.IsEnabled = false; _cancellation.Dispose(); _cancellation = null; }
-        if (!ReferenceEquals(_report, report)) return;
-        _selectedPath.Text = kind + "（最多显示10000项，临时限制） · " + _report.RootPath + (order is ReportOrder.Oldest or ReportOrder.Newest ? " · 当前按修改时间" : "");
-        if (byAllocation) _selectedPath.Text += " · 占用未知项不参与排序，硬链接按去重占用";
-        if (missingDetails is not null) _selectedPath.Text += " · 仅显示目录：" + missingDetails;
-        if (report.MinimumFileBytes > 0) _selectedPath.Text += $" · 快速估算门槛 > {report.MinimumFileBytes / 1048576} MiB，估算仅累计符合门槛的文件";
-        if (_filterDescription.Length > 0)
-            _selectedPath.Text += " · 列表筛选：" + (_filterExclude ? "排除 " : "") + _filterDescription + "（扫描总量和导出为全部项）";
-        SetRows(rows); _folderPager.Visibility = Visibility.Collapsed;
-        _filePager.Visibility = Visibility.Collapsed;
-        _status.Text = (globalSize ? "筛选完成 · 显示 " : "报表已生成 · 显示 ") + rows.Count.ToString("N0") + " 项" + (rows.Count == 10000 ? "（显示上限 10,000 项）" : "");
-        if (missingDetails is not null) _status.Text += " · 仅筛选目录，" + missingDetails;
-        if (partialGlobalResult)
-            _status.Text += " · 原扫描不完整，仍可能有其他项目达到门槛";
-        _chartCancellation?.Cancel(); ++_chartRequest; _chart.SetNodes([]); // A global report is not a disjoint directory breakdown.
-    }
-    private async Task ExportReport()
-    {
-        if (_report is null || _busy) return;
-        CancelFolderBrowse();
-        var dialog = new SaveFileDialog { Title = "导出扫描结果或 AI 分析摘要", FileName = "ff-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"), DefaultExt = ".md", Filter = "AI 分析摘要（Markdown）|*.md|JSON 扫描快照|*.json|CSV 统计表|*.csv|XML 统计表|*.xml", OverwritePrompt = false };
-        if (dialog.ShowDialog(this) != true) return;
-        var report = _report;
+        var resume = _browseCancellation is not null;
+        var offset = _browseOffset;
+        if (resume) CancelFolderBrowse();
         _export.IsEnabled = _scan.IsEnabled = false;
-        _busy = true; _status.Text = "正在导出报告…";
+        _busy = _cancel.IsEnabled = true;
+        _cancellation = new CancellationTokenSource();
+        var token = _cancellation.Token;
+        _status.Text = snapshot ? "正在保存扫描快照…" : "正在导出扫描报告…";
         SetProgress(true);
         try
         {
             await Task.Run(() =>
             {
-                if (string.Equals(Path.GetExtension(dialog.FileName), ".md", StringComparison.OrdinalIgnoreCase)) AnalysisReportWriter.Write(report, dialog.FileName);
-                else ReportWriter.Write(report, dialog.FileName);
-            });
-            _status.Text = "已导出：" + dialog.FileName;
+                if (string.Equals(Path.GetExtension(destination), ".md", StringComparison.OrdinalIgnoreCase))
+                    AnalysisReportWriter.Write(report, destination, token);
+                else ReportWriter.Write(report, destination, token);
+            }, token);
+            _status.Text = "已保存 · " + destination;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        { MessageBox.Show(this, ex.Message, "未导出", MessageBoxButton.OK, MessageBoxImage.Information); }
-        finally { _busy = false; _export.IsEnabled = _scan.IsEnabled = true; SetProgress(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { _status.Text = "已取消导出"; }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
+            or ArgumentException or JsonException or System.Security.SecurityException)
+        { _status.Text = "导出失败 · " + ex.Message; }
+        finally
+        {
+            _busy = _cancel.IsEnabled = false;
+            _cancellation.Dispose();
+            _cancellation = null;
+            _export.IsEnabled = _scan.IsEnabled = true;
+            SetProgress(false);
+            if (resume && !_closing) BeginFolderFiles(offset);
+        }
     }
     private void ExportChart()
     {
@@ -1645,6 +1778,28 @@ public sealed partial class ScanWindow : Window
         { _status.Text = "图表未导出：" + ex.Message; }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
+    private void ShowFilePageError(string message)
+    {
+        _emptyList.Text = message;
+        _filePrevious.Visibility = _fileNext.Visibility = Visibility.Collapsed;
+        _filePageLabel.Text = "明细未读取";
+        _filePageLabel.ToolTip = _status.Text = message;
+        _filePager.Visibility = Visibility.Visible;
+    }
+
+    private static Button PageButton(string name, string glyph)
+    {
+        var button = new Button { Content = glyph, ToolTip = name, Width = 23, Height = 24, MinHeight = 0, Padding = new Thickness(0), FontSize = 16 };
+        System.Windows.Automation.AutomationProperties.SetName(button, name);
+        return button;
+    }
+
+    private static TextBlock PageLabel() => new()
+    {
+        VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Foreground = Brushes.SlateGray,
+        Margin = new Thickness(4, 0, 4, 0), MaxWidth = 70, TextTrimming = TextTrimming.CharacterEllipsis
+    };
+
     private static Button MakeButton(string name) => new() { Content = name, Padding = new Thickness(13, 4, 13, 4), Margin = new Thickness(6, 0, 0, 0) };
     private static long PercentBase(ScanReport report, ScanNode node, long fallback)
     {
@@ -1754,14 +1909,17 @@ public sealed partial class ScanWindow : Window
         NodeSizeState.SkippedLink => ScanDiagnostics.DescribeNode(node),
         NodeSizeState.Unknown => ScanDiagnostics.DescribeNode(node) is { Length: > 0 } reason ? reason : "未完成（大小未知）",
         NodeSizeState.Partial => FormatBytes(node.TotalBytes) + "（部分）",
-        NodeSizeState.Known when node.IsDirectory && node.TotalBytes == 0 && minimumFileBytes > 0 => "0 B（无符合估算门槛的文件）",
+        NodeSizeState.Known when node.IsDirectory && node.TotalBytes == 0 && minimumFileBytes > 0 => "0 B（无达标文件）",
         _ => FormatBytes(node.TotalBytes)
     };
+    private static readonly string[] SizeUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     public static string FormatBytes(long bytes)
     {
-        var suffixes = new[] { "B", "KiB", "MiB", "GiB", "TiB" }; var value = (double)bytes; var index = 0;
-        while (value >= 1024 && index < suffixes.Length - 1) { value /= 1024; index++; }
-        return $"{value:N2} {suffixes[index]}";
+        if (bytes < 1024) return $"{bytes:N0} B";
+        var value = (double)bytes;
+        var index = 0;
+        while (value >= 1024 && index < SizeUnits.Length - 1) { value /= 1024; index++; }
+        return $"{value:N2} {SizeUnits[index]}";
     }
     private sealed class NodeRow(ScanNode node, long parentBytes, int directDirectories, bool measuresAllocatedSpace, long minimumFileBytes)
     {
@@ -1771,6 +1929,8 @@ public sealed partial class ScanWindow : Window
         public int PathLength => node.PathLength;
         public int NameLength => node.Name.Length;
         public string Kind => node.IsDirectory ? "目录" : "文件";
+        public string NameHint => $"{Kind} · {Path}";
+        public string? Location => System.IO.Path.GetDirectoryName(node.Path);
         public long? SizeValue => NodeSizeStatus.SortableBytes(node);
         public long? RecentBytes { get; set; }
         public string RecentSize => RecentBytes is long bytes ? FormatBytes(bytes) : "—";
@@ -1778,6 +1938,7 @@ public sealed partial class ScanWindow : Window
         public string Allocated => !measuresAllocatedSpace ? "未开启统计" : node.HardLinkDuplicate ? "重复硬链接（已计入其他路径）" : node.TotalAllocatedBytes is long bytes ? FormatBytes(bytes) : "未知（未完整读取）";
         public double? PercentValue => parentBytes > 0 && SizeValue is long bytes ? 100.0 * bytes / parentBytes : null;
         public bool HasPercent => PercentValue.HasValue;
+        public double Fraction => Math.Clamp((PercentValue ?? 0) / 100, 0, 1);
         public string Percent => PercentValue is double percent ? $"{percent:F2}%" + (node.Incomplete ? "（已读）" : "") : "—";
         public string Created => node.CreatedUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "";
         public string Accessed => node.AccessedUtc?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") ?? "";

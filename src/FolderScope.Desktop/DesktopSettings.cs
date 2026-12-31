@@ -14,6 +14,9 @@ public sealed record DesktopSettings
     public bool ShowChart { get; init; } = false;
     public int MemoryBudgetGiB { get; init; } = 8;
     public bool RetainFileNodes { get; init; } = true;
+    public bool StoreDetailsOnDisk { get; init; } = true;
+    public long MinimumMiB { get; init; } = 1;
+    public bool MeasureAllocatedSpace { get; init; }
     public FolderScope.Core.NodeFilterOptions? AdvancedFilter { get; init; }
     public static string FilePath => Path.Combine(AppContext.BaseDirectory, "folderscope.settings.json");
 
@@ -24,6 +27,8 @@ public sealed record DesktopSettings
         if (!double.IsFinite(value.Width) || !double.IsFinite(value.Height))
             throw new InvalidDataException("窗口尺寸无效");
         if (value.MemoryBudgetGiB is not (2 or 4 or 8 or 16)) throw new InvalidDataException("扫描内存预算必须是2、4、8或16 GiB");
+        if (value.MinimumMiB < 0 || value.MinimumMiB > long.MaxValue / 1048576)
+            throw new InvalidDataException("扫描门槛超出有效范围。");
         return value with { Width = Math.Clamp(value.Width, 800, 3840), Height = Math.Clamp(value.Height, 530, 2160) };
     }
 

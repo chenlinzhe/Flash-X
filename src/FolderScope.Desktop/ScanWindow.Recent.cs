@@ -23,15 +23,19 @@ public sealed partial class ScanWindow
     {
         Header = "7 天新增", Binding = new Binding(nameof(NodeRow.RecentSize)),
         SortMemberPath = nameof(NodeRow.RecentBytes), Visibility = Visibility.Collapsed,
-        MinWidth = 96, Width = DataGridLength.Auto
+        MinWidth = 85, Width = 106
     };
     private CancellationTokenSource? _recentCancellation;
     private RecentFiles? _recent;
+    private FileDetailStore.QueryCache _fileQueries = new();
 
-    private void SetRows(List<NodeRow> rows)
+    private void SetRows(List<NodeRow> rows, bool showLocation = false)
     {
         foreach (var row in rows) row.RecentBytes = _recent?.BytesFor(row.Node);
-        _table.ItemsSource = rows;
+        _locationColumn.Visibility = showLocation ? Visibility.Visible : Visibility.Collapsed;
+        _table.ItemsSource = !showLocation && _fileDetailsPath is not null
+            ? new System.Collections.ObjectModel.ObservableCollection<NodeRow>(rows)
+            : rows;
     }
 
     private void ShowRecentColumn(RecentFiles recent)
@@ -45,7 +49,7 @@ public sealed partial class ScanWindow
     {
         _recent = result;
         var label = result.EndUtc.ToLocalTime().Date == DateTime.Today
-            ? "近 7 天新增" : $"{result.EndUtc.ToLocalTime():MM/dd} 截止 · 7 天新增";
+            ? "近 7 天新增" : $"7 天新增 · 截至 {result.EndUtc.ToLocalTime():MM/dd}";
         if (result.Partial) label += "（部分）";
         _recentButton.Content = result.FileCount > 0
             ? $"{label}   {FormatBytes(result.TotalBytes)}  ›"
@@ -63,6 +67,7 @@ public sealed partial class ScanWindow
         _recentCancellation?.Cancel();
         using var cancellation = new CancellationTokenSource();
         _recentCancellation = cancellation;
+        var cache = _fileQueries = new FileDetailStore.QueryCache();
         _recent = null;
         _recentColumn.Visibility = Visibility.Collapsed;
         _recentButton.Visibility = Visibility.Visible;
@@ -78,7 +83,7 @@ public sealed partial class ScanWindow
             }
             var token = cancellation.Token;
             var limit = CurrentMemoryLimit();
-            var result = await Task.Run(() => RecentFiles.Calculate(report, token, limit), token);
+            var result = await Task.Run(() => RecentFiles.Calculate(report, token, limit, cache), token);
             if (token.IsCancellationRequested || !ReferenceEquals(report, _report)) return;
             DisplayRecentFiles(report, result);
         }
@@ -307,12 +312,7 @@ public sealed partial class ScanWindow
         files.Click += (_, _) => ShowList(false);
         ShowList(true);
         if (window.ShowDialog() != true || selection is null || !ReferenceEquals(report, _report)) return;
-        var node = selection;
-        SelectFolder(node.IsDirectory ? node.Id : node.ParentId!.Value);
-        if (!node.IsDirectory)
-        {
-            _analysisChat.SetTarget(report, node.Id, node.Path, () => BuildAnalysisMaterial(report, node));
-            _status.Text = "已打开所在目录，AI 分析目标为 " + node.Path;
-        }
+        if (selection.IsDirectory) OpenFolder(selection.Id);
+        else LocateEntry(selection);
     }
 }

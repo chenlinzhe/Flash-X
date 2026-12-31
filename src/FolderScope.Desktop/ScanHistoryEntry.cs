@@ -10,15 +10,15 @@ internal sealed record ScanHistoryEntry(string Path, string Target, DateTime Fin
 
     internal static ScanHistoryEntry Read(string snapshot)
     {
-        var overview = ScanHistoryOverview.TryRead(snapshot);
-        if (overview is not null) return new(snapshot, overview.RootPath, overview.FinishedUtc);
-        var target = "扫描记录";
-        var time = File.GetLastWriteTimeUtc(snapshot);
-        // Only inspect the envelope prefix. Loading the full snapshot belongs to LoadReport.
+        // Reading the three menu labels does not require deserializing their directory previews.
+        string? target = null;
+        DateTime? time = null;
         using var stream = File.OpenRead(snapshot);
         var bytes = new byte[16384];
         var count = stream.Read(bytes);
-        var reader = new Utf8JsonReader(bytes.AsSpan(0, count), isFinalBlock: false, state: default);
+        var prefix = bytes.AsSpan(0, count);
+        if (prefix.StartsWith(System.Text.Encoding.UTF8.Preamble)) prefix = prefix[3..];
+        var reader = new Utf8JsonReader(prefix, isFinalBlock: false, state: default);
         string? property = null;
         try
         {
@@ -31,12 +31,15 @@ internal sealed record ScanHistoryEntry(string Path, string Target, DateTime Fin
                 }
                 else if (reader.TokenType == JsonTokenType.String && reader.CurrentDepth == 1)
                 {
-                    if (property == "RootPath") target = reader.GetString() ?? target;
+                    if (property == "RootPath") target = reader.GetString();
                     if (property == "FinishedUtc" && reader.TryGetDateTime(out var date)) time = date;
+                    if (target is not null && time.HasValue) return new(snapshot, target, time.Value);
                 }
             }
         }
         catch (JsonException) { }
-        return new(snapshot, target, time);
+        var overview = ScanHistoryOverview.TryRead(snapshot);
+        return new(snapshot, target ?? overview?.RootPath ?? "扫描记录",
+            time ?? overview?.FinishedUtc ?? File.GetLastWriteTimeUtc(snapshot));
     }
 }

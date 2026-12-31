@@ -28,14 +28,17 @@ internal sealed partial record ModelSettings(string BaseUrl = "https://api.deeps
     {
         ModelSettings current;
         try { current = Load(); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
         { MessageBox.Show(owner, "无法读取模型设置：" + ex.Message, "模型设置"); return; }
 
-        var dialog = new Window { Owner = owner, Title = "设置", Width = 1060, Height = 720, MinWidth = 900,
-            MinHeight = 490, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        var area = SystemParameters.WorkArea;
+        var dialog = new Window { Owner = owner, Title = "设置",
+            Width = Math.Min(1060, area.Width * 0.96), Height = Math.Min(720, area.Height * 0.94),
+            MinWidth = Math.Min(780, area.Width * 0.96), MinHeight = Math.Min(460, area.Height * 0.94),
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Resources = InterfaceTheme.Create() };
         var layout = new Grid();
-        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(172) });
+        layout.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
         layout.ColumnDefinitions.Add(new ColumnDefinition());
         layout.RowDefinitions.Add(new RowDefinition());
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -85,6 +88,9 @@ internal sealed partial record ModelSettings(string BaseUrl = "https://api.deeps
             "占用空间可在扫描菜单开启。硬链接去重后的占用归首次扫描路径，其他链接路径不会重复累计。",
             "压缩或稀疏文件的实际占用可能为 0。大小未知表示尚未完整读取，部分大小为已经读取的下限。",
             "软件启动后先显示上次扫描概览，随后恢复完整目录。快照记录的是扫描时的状态。",
+            "按 Ctrl+F 输入名称或路径，选择文件或目录即可缩小范围。Enter 立即筛选，Esc 清空搜索条件。",
+            "双击目录进入，双击搜索到的文件定位到所在目录。Alt+↑ 返回上级，选中项目后按 Ctrl+Shift+C 复制路径。",
+            "近 7 天按扫描完成时间向前计算。刷新清单会核对原文件，发现新文件请重新扫描。",
             "AI 分析会发送当前目标的扫描摘要和本轮对话。可在「模型设置」配置服务，在「AI 分析提示词」修改系统提示词。"
         })
             help.Children.Add(new TextBlock { Text = paragraph, TextWrapping = TextWrapping.Wrap,
@@ -136,7 +142,7 @@ internal sealed partial record ModelSettings(string BaseUrl = "https://api.deeps
                 status.Text = "设置已保存。";
                 return true;
             }
-            catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException
+            catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or UnauthorizedAccessException
                 or InvalidOperationException or JsonException or Win32Exception)
             {
                 status.Foreground = Brushes.DarkRed;
